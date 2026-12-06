@@ -44,6 +44,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -55,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -404,6 +406,64 @@ fun DepartmentAdminDashboardScreen(
 
               DepartmentAdminSection.STUDENTS -> {
                 item {
+                  var rejectingStudent by remember { mutableStateOf<UserProfile?>(null) }
+                  var rejectionReasonInput by rememberSaveable { mutableStateOf("") }
+
+                  rejectingStudent?.let { target ->
+                    AlertDialog(
+                      onDismissRequest = {
+                        rejectingStudent = null
+                        rejectionReasonInput = ""
+                      },
+                      title = { Text("Reject Student Registration") },
+                      text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Text(
+                            text = "Reject academic information for ${target.fullName} (${target.studentId})? The student can correct and resubmit.",
+                            style = MaterialTheme.typography.bodySmall,
+                          )
+                          OutlinedTextField(
+                            value = rejectionReasonInput,
+                            onValueChange = { rejectionReasonInput = it },
+                            label = { Text("Reason for rejection (optional)") },
+                            placeholder = { Text("e.g., Incorrect Student ID or Academic Year") },
+                            modifier = Modifier
+                              .fillMaxWidth()
+                              .testTag("dept_admin_reject_reason_input"),
+                          )
+                        }
+                      },
+                      confirmButton = {
+                        Button(
+                          onClick = {
+                            viewModel.reviewStudentRegistrationAsDepartmentAdmin(
+                              studentUid = target.uid,
+                              approve = false,
+                              rejectionReason = rejectionReasonInput,
+                              adminRecord = adminRecord,
+                            )
+                            rejectingStudent = null
+                            rejectionReasonInput = ""
+                          },
+                          enabled = !isMutating,
+                          modifier = Modifier.testTag("dept_admin_confirm_reject_button"),
+                        ) {
+                          Text("Confirm Reject")
+                        }
+                      },
+                      dismissButton = {
+                        TextButton(
+                          onClick = {
+                            rejectingStudent = null
+                            rejectionReasonInput = ""
+                          },
+                        ) {
+                          Text("Cancel")
+                        }
+                      },
+                    )
+                  }
+
                   Card(
                     modifier = Modifier
                       .fillMaxWidth()
@@ -426,17 +486,99 @@ fun DepartmentAdminDashboardScreen(
                         )
                       } else {
                         summary.departmentStudents.forEach { student ->
+                          val status = student.normalizedRegistrationStatus
                           Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
                           ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                              Text(student.fullName, fontWeight = FontWeight.Bold)
+                            Column(
+                              modifier = Modifier.padding(12.dp),
+                              verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                              Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                              ) {
+                                Text(
+                                  text = student.fullName,
+                                  fontWeight = FontWeight.Bold,
+                                  modifier = Modifier.weight(1f),
+                                )
+                                Surface(
+                                  color = when (status) {
+                                    UserProfile.STATUS_APPROVED -> MaterialTheme.colorScheme.primaryContainer
+                                    UserProfile.STATUS_REJECTED -> MaterialTheme.colorScheme.errorContainer
+                                    else -> WcuGold500.copy(alpha = 0.22f)
+                                  },
+                                  shape = RoundedCornerShape(999.dp),
+                                ) {
+                                  Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = when (status) {
+                                      UserProfile.STATUS_APPROVED -> MaterialTheme.colorScheme.onPrimaryContainer
+                                      UserProfile.STATUS_REJECTED -> MaterialTheme.colorScheme.onErrorContainer
+                                      else -> MaterialTheme.colorScheme.onSurface
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                  )
+                                }
+                              }
                               Text(
                                 "${student.studentId} • ${student.email} • Year ${student.yearOfStudy}",
                                 style = MaterialTheme.typography.bodySmall,
                               )
+                              Text(
+                                "${student.academicYear.ifBlank { "2026/27" }} • ${student.semester.ifBlank { "Semester I" }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              )
+                              if (student.isRegistrationRejected && student.rejectionReason.isNotBlank()) {
+                                Text(
+                                  text = "Rejection reason: ${student.rejectionReason}",
+                                  style = MaterialTheme.typography.labelSmall,
+                                  color = MaterialTheme.colorScheme.error,
+                                )
+                              }
+                              Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                              ) {
+                                if (!student.isRegistrationApproved) {
+                                  Button(
+                                    onClick = {
+                                      viewModel.reviewStudentRegistrationAsDepartmentAdmin(
+                                        studentUid = student.uid,
+                                        approve = true,
+                                        adminRecord = adminRecord,
+                                      )
+                                    },
+                                    enabled = !isMutating,
+                                    modifier = Modifier
+                                      .weight(1f)
+                                      .testTag("dept_admin_approve_student_${student.uid}"),
+                                  ) {
+                                    Text("Approve")
+                                  }
+                                }
+                                if (!student.isRegistrationRejected) {
+                                  OutlinedButton(
+                                    onClick = {
+                                      rejectionReasonInput = ""
+                                      rejectingStudent = student
+                                    },
+                                    enabled = !isMutating,
+                                    modifier = Modifier
+                                      .weight(1f)
+                                      .testTag("dept_admin_reject_student_${student.uid}"),
+                                  ) {
+                                    Text("Reject")
+                                  }
+                                }
+                              }
                             }
                           }
                         }

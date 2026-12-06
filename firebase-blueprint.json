@@ -16,6 +16,13 @@
         "facultyId": { "type": "string" },
         "departmentId": { "type": "string" },
         "yearOfStudy": { "type": "integer" },
+        "academicYear": { "type": "string" },
+        "semester": { "type": "string" },
+        "registrationStatus": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REJECTED"]
+        },
+        "rejectionReason": { "type": "string" },
         "isActive": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

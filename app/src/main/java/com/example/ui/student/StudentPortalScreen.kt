@@ -38,21 +38,28 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -60,8 +67,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -77,6 +86,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.FeedbackBannerCard
 import com.example.R
+import com.example.WCU_FACULTIES_AND_DEPTS
+import com.example.WCU_SEMESTER_OPTIONS
 import com.example.data.model.PendingCourseEvaluationItem
 import com.example.data.model.RecentEvaluationActivityItem
 import com.example.data.model.StudentDashboardSummary
@@ -119,8 +130,23 @@ fun StudentPortalScreen(
     ),
 ) {
   val uiState by dashboardViewModel.uiState.collectAsStateWithLifecycle()
+  val isResubmittingProfile by dashboardViewModel.isResubmittingProfile.collectAsStateWithLifecycle()
+  val submissionFeedback by dashboardViewModel.submissionFeedback.collectAsStateWithLifecycle()
   var currentTab by rememberSaveable { mutableStateOf(StudentPortalTab.HOME) }
   var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
+
+  val liveProfile = (uiState as? StudentDashboardUiState.Success)?.summary?.profile ?: profile
+  val isApproved = liveProfile.isRegistrationApproved
+
+  LaunchedEffect(isApproved) {
+    if (
+      !isApproved &&
+      currentTab != StudentPortalTab.HOME &&
+      currentTab != StudentPortalTab.PROFILE
+    ) {
+      currentTab = StudentPortalTab.HOME
+    }
+  }
 
   if (currentTab != StudentPortalTab.HOME) {
     BackHandler { currentTab = StudentPortalTab.HOME }
@@ -173,7 +199,7 @@ fun StudentPortalScreen(
               color = WcuWhite,
             )
             Text(
-              text = "${profile.studentId} • ${profile.fullName}",
+              text = "${liveProfile.studentId} • ${liveProfile.fullName}",
               style = MaterialTheme.typography.labelSmall,
               color = WcuBlue100,
               maxLines = 1,
@@ -222,27 +248,29 @@ fun StudentPortalScreen(
           label = { Text("Home") },
           modifier = Modifier.testTag("student_tab_home"),
         )
-        NavigationBarItem(
-          selected = currentTab == StudentPortalTab.TEACHERS,
-          onClick = { currentTab = StudentPortalTab.TEACHERS },
-          icon = { Icon(Icons.Default.Groups, contentDescription = "Teachers") },
-          label = { Text("Teachers") },
-          modifier = Modifier.testTag("student_tab_teachers"),
-        )
-        NavigationBarItem(
-          selected = currentTab == StudentPortalTab.EVALUATIONS,
-          onClick = { currentTab = StudentPortalTab.EVALUATIONS },
-          icon = { Icon(Icons.AutoMirrored.Filled.Assignment, contentDescription = "Evaluations") },
-          label = { Text("Evaluations") },
-          modifier = Modifier.testTag("student_tab_evaluations"),
-        )
-        NavigationBarItem(
-          selected = currentTab == StudentPortalTab.HISTORY,
-          onClick = { currentTab = StudentPortalTab.HISTORY },
-          icon = { Icon(Icons.Default.History, contentDescription = "History") },
-          label = { Text("History") },
-          modifier = Modifier.testTag("student_tab_history"),
-        )
+        if (isApproved) {
+          NavigationBarItem(
+            selected = currentTab == StudentPortalTab.TEACHERS,
+            onClick = { currentTab = StudentPortalTab.TEACHERS },
+            icon = { Icon(Icons.Default.Groups, contentDescription = "Teachers") },
+            label = { Text("Teachers") },
+            modifier = Modifier.testTag("student_tab_teachers"),
+          )
+          NavigationBarItem(
+            selected = currentTab == StudentPortalTab.EVALUATIONS,
+            onClick = { currentTab = StudentPortalTab.EVALUATIONS },
+            icon = { Icon(Icons.AutoMirrored.Filled.Assignment, contentDescription = "Evaluations") },
+            label = { Text("Evaluations") },
+            modifier = Modifier.testTag("student_tab_evaluations"),
+          )
+          NavigationBarItem(
+            selected = currentTab == StudentPortalTab.HISTORY,
+            onClick = { currentTab = StudentPortalTab.HISTORY },
+            icon = { Icon(Icons.Default.History, contentDescription = "History") },
+            label = { Text("History") },
+            modifier = Modifier.testTag("student_tab_history"),
+          )
+        }
         NavigationBarItem(
           selected = currentTab == StudentPortalTab.PROFILE,
           onClick = { currentTab = StudentPortalTab.PROFILE },
@@ -313,42 +341,104 @@ fun StudentPortalScreen(
 
         is StudentDashboardUiState.Success -> {
           val summary = state.summary
+          val effectiveBanner =
+            submissionFeedback?.let { (!it.first) to it.second } ?: feedbackBanner
+          val effectiveClearBanner: () -> Unit = {
+            dashboardViewModel.clearSubmissionFeedback()
+            onClearBanner()
+          }
+          val summaryApproved = summary.profile.isRegistrationApproved
+
           when (currentTab) {
             StudentPortalTab.HOME -> {
-              StudentDashboardHomeContent(
-                summary = summary,
-                emailVerified = emailVerified,
-                feedbackBanner = feedbackBanner,
-                onClearBanner = onClearBanner,
-                onSendVerification = onSendVerification,
-                onOpenTeacherDirectory = { currentTab = StudentPortalTab.TEACHERS },
-                onOpenPendingEvaluations = { currentTab = StudentPortalTab.EVALUATIONS },
-                onOpenEvaluationHistory = { currentTab = StudentPortalTab.HISTORY },
-                onStartCourseEvaluation = onNavigateToTeacherEvaluation,
-              )
+              when {
+                summary.profile.isRegistrationApproved -> {
+                  StudentDashboardHomeContent(
+                    summary = summary,
+                    emailVerified = emailVerified,
+                    feedbackBanner = effectiveBanner,
+                    onClearBanner = effectiveClearBanner,
+                    onSendVerification = onSendVerification,
+                    onOpenTeacherDirectory = { currentTab = StudentPortalTab.TEACHERS },
+                    onOpenPendingEvaluations = { currentTab = StudentPortalTab.EVALUATIONS },
+                    onOpenEvaluationHistory = { currentTab = StudentPortalTab.HISTORY },
+                    onStartCourseEvaluation = onNavigateToTeacherEvaluation,
+                  )
+                }
+
+                summary.profile.isRegistrationRejected -> {
+                  StudentRejectedResubmissionHomeContent(
+                    summary = summary,
+                    isResubmitting = isResubmittingProfile,
+                    feedbackBanner = effectiveBanner,
+                    onClearBanner = effectiveClearBanner,
+                    onResubmit = dashboardViewModel::resubmitAcademicRegistration,
+                  )
+                }
+
+                else -> {
+                  StudentPendingApprovalHomeContent(
+                    summary = summary,
+                    feedbackBanner = effectiveBanner,
+                    onClearBanner = effectiveClearBanner,
+                    onRefreshStatus = dashboardViewModel::refreshDashboard,
+                    onOpenProfile = { currentTab = StudentPortalTab.PROFILE },
+                  )
+                }
+              }
             }
 
             StudentPortalTab.TEACHERS -> {
-              AcademicDirectoryScreen(
-                studentProfile = summary.profile,
-                onBackHome = { currentTab = StudentPortalTab.HOME },
-                onStartCourseEvaluation = onNavigateToTeacherEvaluation,
-              )
+              if (summaryApproved) {
+                AcademicDirectoryScreen(
+                  studentProfile = summary.profile,
+                  onBackHome = { currentTab = StudentPortalTab.HOME },
+                  onStartCourseEvaluation = onNavigateToTeacherEvaluation,
+                )
+              } else {
+                StudentPendingApprovalHomeContent(
+                  summary = summary,
+                  feedbackBanner = effectiveBanner,
+                  onClearBanner = effectiveClearBanner,
+                  onRefreshStatus = dashboardViewModel::refreshDashboard,
+                  onOpenProfile = { currentTab = StudentPortalTab.PROFILE },
+                )
+              }
             }
 
             StudentPortalTab.EVALUATIONS -> {
-              StudentPendingEvaluationsTabContent(
-                summary = summary,
-                onBackHome = { currentTab = StudentPortalTab.HOME },
-                onStartCourseEvaluation = onNavigateToTeacherEvaluation,
-              )
+              if (summaryApproved) {
+                StudentPendingEvaluationsTabContent(
+                  summary = summary,
+                  onBackHome = { currentTab = StudentPortalTab.HOME },
+                  onStartCourseEvaluation = onNavigateToTeacherEvaluation,
+                )
+              } else {
+                StudentPendingApprovalHomeContent(
+                  summary = summary,
+                  feedbackBanner = effectiveBanner,
+                  onClearBanner = effectiveClearBanner,
+                  onRefreshStatus = dashboardViewModel::refreshDashboard,
+                  onOpenProfile = { currentTab = StudentPortalTab.PROFILE },
+                )
+              }
             }
 
             StudentPortalTab.HISTORY -> {
-              StudentEvaluationHistoryTabContent(
-                summary = summary,
-                onBackHome = { currentTab = StudentPortalTab.HOME },
-              )
+              if (summaryApproved) {
+                StudentEvaluationHistoryTabContent(
+                  summary = summary,
+                  onBackHome = { currentTab = StudentPortalTab.HOME },
+                )
+              } else {
+                StudentPendingApprovalHomeContent(
+                  summary = summary,
+                  feedbackBanner = effectiveBanner,
+                  onClearBanner = effectiveClearBanner,
+                  onRefreshStatus = dashboardViewModel::refreshDashboard,
+                  onOpenProfile = { currentTab = StudentPortalTab.PROFILE },
+                )
+              }
             }
 
             StudentPortalTab.PROFILE -> {
@@ -1349,6 +1439,21 @@ private fun StudentProfileTabContent(
           ProfileDetailRow(label = "Faculty", value = summary.facultyDisplayName)
           ProfileDetailRow(label = "Department", value = summary.departmentDisplayName)
           ProfileDetailRow(label = "Year of Study", value = "Year ${profile.yearOfStudy}")
+          ProfileDetailRow(
+            label = "Academic Year",
+            value = profile.academicYear.ifBlank { "2026/27" },
+          )
+          ProfileDetailRow(
+            label = "Semester",
+            value = profile.semester.ifBlank { "Semester I" },
+          )
+          ProfileDetailRow(
+            label = "Registration Status",
+            value = profile.normalizedRegistrationStatus,
+          )
+          if (profile.isRegistrationRejected && profile.rejectionReason.isNotBlank()) {
+            ProfileDetailRow(label = "Rejection Reason", value = profile.rejectionReason)
+          }
           ProfileDetailRow(label = "Role", value = profile.role.uppercase())
           ProfileDetailRow(label = "Account Status", value = if (profile.isActive) "ACTIVE" else "INACTIVE")
           ProfileDetailRow(label = "UID", value = profile.uid)
@@ -1381,6 +1486,483 @@ private fun StudentProfileTabContent(
         Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null)
         Spacer(modifier = Modifier.width(8.dp))
         Text("Sign Out of Student Portal")
+      }
+    }
+
+    item { Spacer(modifier = Modifier.height(16.dp)) }
+  }
+}
+
+@Composable
+private fun StudentPendingApprovalHomeContent(
+  summary: StudentDashboardSummary,
+  feedbackBanner: Pair<Boolean, String>?,
+  onClearBanner: () -> Unit,
+  onRefreshStatus: () -> Unit,
+  onOpenProfile: () -> Unit,
+) {
+  val profile = summary.profile
+  LazyColumn(
+    modifier = Modifier
+      .fillMaxWidth()
+      .widthIn(max = 640.dp)
+      .padding(horizontal = 16.dp)
+      .testTag("student_pending_approval_home"),
+    verticalArrangement = Arrangement.spacedBy(14.dp),
+  ) {
+    item { Spacer(modifier = Modifier.height(4.dp)) }
+
+    if (feedbackBanner != null) {
+      item {
+        FeedbackBannerCard(
+          isError = feedbackBanner.first,
+          message = feedbackBanner.second,
+          onDismiss = onClearBanner,
+        )
+      }
+    }
+
+    item {
+      Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = WcuNavy900),
+      ) {
+        Column(
+          modifier = Modifier.padding(18.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "Welcome, ${profile.fullName}",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = WcuWhite,
+              modifier = Modifier.weight(1f),
+            )
+            Surface(
+              color = WcuGold500.copy(alpha = 0.22f),
+              shape = RoundedCornerShape(999.dp),
+            ) {
+              Text(
+                text = "PENDING APPROVAL",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = WcuGold500,
+                modifier = Modifier
+                  .padding(horizontal = 10.dp, vertical = 4.dp)
+                  .testTag("student_status_badge_pending"),
+              )
+            }
+          }
+          Text(
+            text = "Your @wcu.edu.et email is verified. Your academic registration is currently awaiting administrator approval.",
+            style = MaterialTheme.typography.bodySmall,
+            color = WcuBlue100,
+          )
+        }
+      }
+    }
+
+    item {
+      Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+          containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        ),
+      ) {
+        Column(
+          modifier = Modifier.padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.PendingActions,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Text(
+              text = "What Happens Next",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+          }
+          Text(
+            text = "• An authorized Department Admin or Super Admin will review your Student ID, Faculty, Department, Academic Year, and Semester.\n• While your status is PENDING, department teacher lists and teacher evaluation forms remain locked.\n• Once approved, your dashboard will automatically unlock your department's teachers and evaluations.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+          )
+        }
+      }
+    }
+
+    item {
+      Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+      ) {
+        Column(
+          modifier = Modifier.padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = "Submitted Academic Information",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+          )
+          HorizontalDivider()
+          ProfileDetailRow(label = "Student ID", value = profile.studentId)
+          ProfileDetailRow(label = "Email", value = profile.email)
+          ProfileDetailRow(label = "Faculty", value = summary.facultyDisplayName)
+          ProfileDetailRow(label = "Department", value = summary.departmentDisplayName)
+          ProfileDetailRow(label = "Year of Study", value = "Year ${profile.yearOfStudy}")
+          ProfileDetailRow(label = "Academic Year", value = profile.academicYear.ifBlank { "2026/27" })
+          ProfileDetailRow(label = "Semester", value = profile.semester.ifBlank { "Semester I" })
+          ProfileDetailRow(label = "Approval Status", value = profile.normalizedRegistrationStatus)
+        }
+      }
+    }
+
+    item {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Button(
+          onClick = onRefreshStatus,
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("pending_refresh_status_button"),
+          shape = RoundedCornerShape(12.dp),
+        ) {
+          Icon(Icons.Default.Refresh, contentDescription = null)
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Check Status")
+        }
+        OutlinedButton(
+          onClick = onOpenProfile,
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("pending_open_profile_button"),
+          shape = RoundedCornerShape(12.dp),
+        ) {
+          Text("View Profile")
+        }
+      }
+    }
+
+    item { Spacer(modifier = Modifier.height(16.dp)) }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StudentRejectedResubmissionHomeContent(
+  summary: StudentDashboardSummary,
+  isResubmitting: Boolean,
+  feedbackBanner: Pair<Boolean, String>?,
+  onClearBanner: () -> Unit,
+  onResubmit: (String, String, String, String, Int, String, String) -> Unit,
+) {
+  val profile = summary.profile
+  val facultyKeys = WCU_FACULTIES_AND_DEPTS.keys.toList()
+
+  var fullName by rememberSaveable(profile.uid, profile.fullName) { mutableStateOf(profile.fullName) }
+  var studentId by rememberSaveable(profile.uid, profile.studentId) { mutableStateOf(profile.studentId) }
+  var selectedFacultyId by rememberSaveable(profile.uid, profile.facultyId) {
+    mutableStateOf(
+      if (WCU_FACULTIES_AND_DEPTS.containsKey(profile.facultyId)) profile.facultyId else facultyKeys.first(),
+    )
+  }
+  val availableDepts = WCU_FACULTIES_AND_DEPTS[selectedFacultyId]?.second.orEmpty()
+  var selectedDepartmentId by remember(selectedFacultyId, profile.departmentId) {
+    mutableStateOf(
+      availableDepts.firstOrNull { it.first == profile.departmentId }?.first
+        ?: availableDepts.firstOrNull()?.first.orEmpty(),
+    )
+  }
+  var selectedYear by rememberSaveable(profile.uid, profile.yearOfStudy) {
+    mutableStateOf(profile.yearOfStudy.coerceIn(1, 5))
+  }
+  var academicYear by rememberSaveable(profile.uid, profile.academicYear) {
+    mutableStateOf(profile.academicYear.ifBlank { "2026/27" })
+  }
+  var selectedSemester by rememberSaveable(profile.uid, profile.semester) {
+    mutableStateOf(
+      profile.semester.takeIf { it.isNotBlank() } ?: WCU_SEMESTER_OPTIONS.first(),
+    )
+  }
+
+  var facultyExpanded by remember { mutableStateOf(false) }
+  var deptExpanded by remember { mutableStateOf(false) }
+  var semesterExpanded by remember { mutableStateOf(false) }
+
+  LazyColumn(
+    modifier = Modifier
+      .fillMaxWidth()
+      .widthIn(max = 640.dp)
+      .padding(horizontal = 16.dp)
+      .testTag("student_rejected_resubmission_home"),
+    verticalArrangement = Arrangement.spacedBy(14.dp),
+  ) {
+    item { Spacer(modifier = Modifier.height(4.dp)) }
+
+    if (feedbackBanner != null) {
+      item {
+        FeedbackBannerCard(
+          isError = feedbackBanner.first,
+          message = feedbackBanner.second,
+          onDismiss = onClearBanner,
+        )
+      }
+    }
+
+    item {
+      Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+          containerColor = MaterialTheme.colorScheme.errorContainer,
+        ),
+      ) {
+        Column(
+          modifier = Modifier.padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Warning,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Text(
+              text = "Academic Registration Rejected",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onErrorContainer,
+              modifier = Modifier.testTag("student_status_badge_rejected"),
+            )
+          }
+          Text(
+            text = if (profile.rejectionReason.isNotBlank()) {
+              "Administrator feedback: ${profile.rejectionReason}"
+            } else {
+              "An administrator requested corrections to your academic information before approval."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+          )
+          Text(
+            text = "Please correct your Student ID, Faculty, Department, Academic Year, or Semester below and resubmit for administrator review.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+          )
+        }
+      }
+    }
+
+    item {
+      Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+      ) {
+        Column(
+          modifier = Modifier.padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Text(
+            text = "Correct & Resubmit Academic Information",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+          )
+
+          OutlinedTextField(
+            value = fullName,
+            onValueChange = { fullName = it },
+            label = { Text("Full Name") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("resubmit_full_name_input"),
+          )
+
+          OutlinedTextField(
+            value = studentId,
+            onValueChange = { studentId = it },
+            label = { Text("Wachemo University Student ID") },
+            placeholder = { Text("e.g., WCU/1420/16") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("resubmit_student_id_input"),
+          )
+
+          ExposedDropdownMenuBox(
+            expanded = facultyExpanded,
+            onExpandedChange = { facultyExpanded = !facultyExpanded },
+          ) {
+            OutlinedTextField(
+              value = WCU_FACULTIES_AND_DEPTS[selectedFacultyId]?.first.orEmpty(),
+              onValueChange = {},
+              readOnly = true,
+              label = { Text("College / Faculty") },
+              trailingIcon = {
+                ExposedDropdownMenuDefaults.TrailingIcon(expanded = facultyExpanded)
+              },
+              modifier = Modifier
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                .fillMaxWidth(),
+            )
+            ExposedDropdownMenu(
+              expanded = facultyExpanded,
+              onDismissRequest = { facultyExpanded = false },
+            ) {
+              WCU_FACULTIES_AND_DEPTS.forEach { (facId, pair) ->
+                DropdownMenuItem(
+                  text = { Text(pair.first) },
+                  onClick = {
+                    selectedFacultyId = facId
+                    facultyExpanded = false
+                  },
+                )
+              }
+            }
+          }
+
+          ExposedDropdownMenuBox(
+            expanded = deptExpanded,
+            onExpandedChange = { deptExpanded = !deptExpanded },
+          ) {
+            val selectedDeptLabel =
+              availableDepts.firstOrNull { it.first == selectedDepartmentId }?.second.orEmpty()
+            OutlinedTextField(
+              value = selectedDeptLabel,
+              onValueChange = {},
+              readOnly = true,
+              label = { Text("Academic Department") },
+              trailingIcon = {
+                ExposedDropdownMenuDefaults.TrailingIcon(expanded = deptExpanded)
+              },
+              modifier = Modifier
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                .fillMaxWidth(),
+            )
+            ExposedDropdownMenu(
+              expanded = deptExpanded,
+              onDismissRequest = { deptExpanded = false },
+            ) {
+              availableDepts.forEach { (depId, depName) ->
+                DropdownMenuItem(
+                  text = { Text(depName) },
+                  onClick = {
+                    selectedDepartmentId = depId
+                    deptExpanded = false
+                  },
+                )
+              }
+            }
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            (1..5).forEach { yr ->
+              FilterChip(
+                selected = selectedYear == yr,
+                onClick = { selectedYear = yr },
+                label = { Text("Yr $yr") },
+              )
+            }
+          }
+
+          OutlinedTextField(
+            value = academicYear,
+            onValueChange = { academicYear = it },
+            label = { Text("Academic Year") },
+            placeholder = { Text("e.g., 2026/27") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("resubmit_academic_year_input"),
+          )
+
+          ExposedDropdownMenuBox(
+            expanded = semesterExpanded,
+            onExpandedChange = { semesterExpanded = !semesterExpanded },
+          ) {
+            OutlinedTextField(
+              value = selectedSemester,
+              onValueChange = {},
+              readOnly = true,
+              label = { Text("Semester") },
+              trailingIcon = {
+                ExposedDropdownMenuDefaults.TrailingIcon(expanded = semesterExpanded)
+              },
+              modifier = Modifier
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                .fillMaxWidth(),
+            )
+            ExposedDropdownMenu(
+              expanded = semesterExpanded,
+              onDismissRequest = { semesterExpanded = false },
+            ) {
+              WCU_SEMESTER_OPTIONS.forEach { sem ->
+                DropdownMenuItem(
+                  text = { Text(sem) },
+                  onClick = {
+                    selectedSemester = sem
+                    semesterExpanded = false
+                  },
+                )
+              }
+            }
+          }
+
+          Button(
+            onClick = {
+              onResubmit(
+                fullName,
+                studentId,
+                selectedFacultyId,
+                selectedDepartmentId,
+                selectedYear,
+                academicYear,
+                selectedSemester,
+              )
+            },
+            enabled = !isResubmitting,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(50.dp)
+              .testTag("resubmit_academic_info_button"),
+            shape = RoundedCornerShape(12.dp),
+          ) {
+            if (isResubmitting) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(22.dp),
+                color = MaterialTheme.colorScheme.onPrimary,
+                strokeWidth = 2.dp,
+              )
+            } else {
+              Text("Resubmit Academic Information")
+            }
+          }
+        }
       }
     }
 

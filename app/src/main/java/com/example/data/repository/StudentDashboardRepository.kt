@@ -24,11 +24,14 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
@@ -78,6 +81,23 @@ class StudentDashboardRepository(
     val faculty = fetchFacultyOrNull(profile.facultyId)
     val department = fetchDepartmentOrNull(profile.departmentId)
     val activeSemester = fetchActiveSemesterOrNull()
+
+    // While PENDING or REJECTED (or email not verified), students can view their profile and instructions
+    // but cannot access department-specific teachers, courses, or submit evaluations.
+    if (!profile.isRegistrationApproved || auth.currentUser?.isEmailVerified != true) {
+      return@runCatching buildDashboardSummary(
+        profile = profile,
+        faculty = faculty,
+        department = department,
+        activeSemester = activeSemester,
+        departmentTeachers = emptyList(),
+        teacherById = emptyMap(),
+        departmentCourses = emptyList(),
+        courseById = emptyMap(),
+        studentEvaluations = emptyList(),
+      )
+    }
+
     val departmentTeachers = fetchActiveTeachersForDepartment(profile.departmentId)
     val departmentCourses = fetchActiveCoursesForDepartment(profile.departmentId, activeSemester?.id)
     val studentEvaluations = fetchStudentEvaluations(profile.uid)
@@ -126,23 +146,16 @@ class StudentDashboardRepository(
 
   /**
    * Real-time reactive stream of the Student Dashboard summary backed by Firestore snapshot listeners.
+   * Dynamically switches between profile-only mode (PENDING/REJECTED) and full department teacher/course
+   * listeners (APPROVED + verified email) so admin approval unlocks access immediately without re-login.
    */
+  @OptIn(ExperimentalCoroutinesApi::class)
   fun observeStudentDashboard(
     fallbackProfile: UserProfile,
   ): Flow<StudentDashboardSummary> = flow {
     val uid = fallbackProfile.uid.ifBlank { requireUserId() }
     val userDocRef = db.collection(COLLECTION_USERS).document(uid)
-    val teachersQuery =
-      db.collection(COLLECTION_TEACHERS)
-        .whereEqualTo("departmentId", fallbackProfile.departmentId)
-        .whereEqualTo("isActive", true)
-    val coursesQuery =
-      db.collection(COLLECTION_COURSES)
-        .whereEqualTo("departmentId", fallbackProfile.departmentId)
-        .whereEqualTo("isActive", true)
-    val evaluationsQuery =
-      db.collection(COLLECTION_EVALUATIONS)
-        .whereEqualTo("studentId", uid)
+    val activeSemester = fetchActiveSemesterOrNull()
 
     val userFlow =
       userDocRef.snapshots().map { snap ->
@@ -150,47 +163,82 @@ class StudentDashboardRepository(
           ?: fallbackProfile
       }
 
-    val teachersFlow =
-      teachersQuery.snapshots().map { snap ->
-        snap.toObjects(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-      }
-
-    val coursesFlow =
-      coursesQuery.snapshots().map { snap ->
-        snap.toObjects(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-      }
-
-    val evaluationsFlow =
-      evaluationsQuery.snapshots().map { snap ->
-        snap.toObjects(
-          TeacherEvaluation::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        )
-      }
-
-    val faculty = fetchFacultyOrNull(fallbackProfile.facultyId)
-    val department = fetchDepartmentOrNull(fallbackProfile.departmentId)
-    val activeSemester = fetchActiveSemesterOrNull()
-
     emitAll(
-      combine(userFlow, teachersFlow, coursesFlow, evaluationsFlow) {
-          liveProfile,
-          liveTeachers,
-          liveCourses,
-          liveEvaluations ->
-          val teacherById = liveTeachers.associateBy { it.id }
-          val courseById = liveCourses.associateBy { it.id }
-          buildDashboardSummary(
-            profile = liveProfile,
-            faculty = faculty,
-            department = department,
-            activeSemester = activeSemester,
-            departmentTeachers = liveTeachers,
-            teacherById = teacherById,
-            departmentCourses = liveCourses,
-            courseById = courseById,
-            studentEvaluations = liveEvaluations,
-          )
+      userFlow
+        .flatMapLatest { liveProfile ->
+          val faculty = fetchFacultyOrNull(liveProfile.facultyId)
+          val department = fetchDepartmentOrNull(liveProfile.departmentId)
+
+          if (!liveProfile.isRegistrationApproved || auth.currentUser?.isEmailVerified != true) {
+            flowOf(
+              buildDashboardSummary(
+                profile = liveProfile,
+                faculty = faculty,
+                department = department,
+                activeSemester = activeSemester,
+                departmentTeachers = emptyList(),
+                teacherById = emptyMap(),
+                departmentCourses = emptyList(),
+                courseById = emptyMap(),
+                studentEvaluations = emptyList(),
+              )
+            )
+          } else {
+            val teachersQuery =
+              db.collection(COLLECTION_TEACHERS)
+                .whereEqualTo("departmentId", liveProfile.departmentId)
+                .whereEqualTo("isActive", true)
+            val coursesQuery =
+              db.collection(COLLECTION_COURSES)
+                .whereEqualTo("departmentId", liveProfile.departmentId)
+                .whereEqualTo("isActive", true)
+            val evaluationsQuery =
+              db.collection(COLLECTION_EVALUATIONS)
+                .whereEqualTo("studentId", uid)
+
+            val teachersFlow =
+              teachersQuery.snapshots().map { snap ->
+                snap.toObjects(
+                  Teacher::class.java,
+                  DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                )
+              }
+
+            val coursesFlow =
+              coursesQuery.snapshots().map { snap ->
+                snap.toObjects(
+                  Course::class.java,
+                  DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                )
+              }
+
+            val evaluationsFlow =
+              evaluationsQuery.snapshots().map { snap ->
+                snap.toObjects(
+                  TeacherEvaluation::class.java,
+                  DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                )
+              }
+
+            combine(teachersFlow, coursesFlow, evaluationsFlow) {
+              liveTeachers,
+              liveCourses,
+              liveEvaluations ->
+              val teacherById = liveTeachers.associateBy { it.id }
+              val courseById = liveCourses.associateBy { it.id }
+              buildDashboardSummary(
+                profile = liveProfile,
+                faculty = faculty,
+                department = department,
+                activeSemester = activeSemester,
+                departmentTeachers = liveTeachers,
+                teacherById = teacherById,
+                departmentCourses = liveCourses,
+                courseById = courseById,
+                studentEvaluations = liveEvaluations,
+              )
+            }
+          }
         }
         .catch { error ->
           val firestoreError =
@@ -504,6 +552,16 @@ class StudentDashboardRepository(
 
     if (!profile.isActive || profile.role != UserProfile.ROLE_STUDENT) {
       throw SecurityException("Only active students can submit teacher evaluations.")
+    }
+    if (auth.currentUser?.isEmailVerified != true) {
+      throw SecurityException(
+        "Please verify your Wachemo University email address before submitting teacher evaluations."
+      )
+    }
+    if (!profile.isRegistrationApproved) {
+      throw SecurityException(
+        "Your academic registration (${profile.normalizedRegistrationStatus}) must be APPROVED by an administrator before submitting teacher evaluations."
+      )
     }
 
     val course =

@@ -26,7 +26,7 @@ data class AdminAccountRecord(
   val isSuperAdmin: Boolean
     get() =
       isActive &&
-        (role == UserProfile.ROLE_SUPER_ADMIN || role == UserProfile.ROLE_ADMIN || role.isBlank())
+        role == UserProfile.ROLE_SUPER_ADMIN
 
   val isDepartmentAdmin: Boolean
     get() =

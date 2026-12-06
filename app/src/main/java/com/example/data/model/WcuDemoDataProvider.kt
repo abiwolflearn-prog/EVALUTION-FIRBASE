@@ -1,5 +1,6 @@
 package com.example.data.model
 
+import com.example.BuildConfig
 import com.example.data.repository.AcademicDirectorySnapshot
 import com.example.data.repository.TeacherCourseAssignmentItem
 import com.example.data.repository.TeacherProfileDetails
@@ -7,15 +8,22 @@ import kotlin.math.roundToInt
 
 /**
  * Provides realistic Wachemo University academic records for interactive Demo Student,
- * Demo Department Admin, and Demo Super Admin sessions when exploring the app via the
- * Demo Login buttons without an active Google account on the emulator.
+ * Demo Department Admin, and Demo Super Admin sessions during local development/testing ONLY.
+ * Demo sessions are strictly disabled in release/production builds (`BuildConfig.DEBUG == false`).
  */
 object WcuDemoDataProvider {
   const val DEMO_STUDENT_UID = "demo_student_wcu"
   const val DEMO_DEPT_ADMIN_UID = "demo_dept_admin_se"
   const val DEMO_SUPER_ADMIN_UID = "demo_super_admin_wcu"
 
-  fun isDemoUid(uid: String?): Boolean = uid != null && uid.startsWith("demo_")
+  fun isDemoModeAllowed(overrideFlag: Boolean = BuildConfig.DEBUG): Boolean = overrideFlag
+
+  fun isDemoUid(
+    uid: String?,
+    demoModeAllowed: Boolean = BuildConfig.DEBUG,
+  ): Boolean = demoModeAllowed && uid != null && uid.startsWith("demo_")
+
+  fun hasDemoUidPrefix(uid: String?): Boolean = uid != null && uid.startsWith("demo_")
 
   val demoStudentProfile =
     UserProfile(
@@ -28,6 +36,9 @@ object WcuDemoDataProvider {
       facultyId = "fac_eng_tech",
       departmentId = "dep_se",
       yearOfStudy = 3,
+      academicYear = "2026/27",
+      semester = "Semester I",
+      registrationStatus = UserProfile.STATUS_APPROVED,
       isActive = true,
     )
 
@@ -61,12 +72,12 @@ object WcuDemoDataProvider {
     AdminAccountRecord(
       uid = DEMO_SUPER_ADMIN_UID,
       fullName = "Prof. Tesfaye Worku (Demo Super Admin)",
-      email = "abelbimrew868@gmail.com",
+      email = "demo.superadmin@wcu.edu.et",
       role = UserProfile.ROLE_SUPER_ADMIN,
       facultyId = null,
       departmentId = null,
       isActive = true,
-      createdBy = "WCU_BOOTSTRAP",
+      createdBy = "WCU_DEMO_ONLY",
     )
 
   val demoSuperAdminProfile =
@@ -248,6 +259,9 @@ object WcuDemoDataProvider {
         facultyId = "fac_eng_tech",
         departmentId = "dep_se",
         yearOfStudy = 3,
+        academicYear = "2026/27",
+        semester = "Semester I",
+        registrationStatus = UserProfile.STATUS_APPROVED,
         isActive = true,
       ),
       UserProfile(
@@ -260,6 +274,9 @@ object WcuDemoDataProvider {
         facultyId = "fac_eng_tech",
         departmentId = "dep_cs",
         yearOfStudy = 4,
+        academicYear = "2026/27",
+        semester = "Semester I",
+        registrationStatus = UserProfile.STATUS_APPROVED,
         isActive = true,
       ),
     )
@@ -366,6 +383,9 @@ object WcuDemoDataProvider {
     questionRatings: Map<String, Int>,
     comment: String,
   ): Result<TeacherEvaluation> = runCatching {
+    if (!studentProfile.isRegistrationApproved) {
+      throw SecurityException("Your academic registration must be APPROVED by an administrator before submitting teacher evaluations.")
+    }
     val (categoryRatings, overallScore) =
       WcuEvaluationRubricCategories.computeScoresFromQuestionRatings(questionRatings)
     val course =
@@ -615,13 +635,14 @@ object WcuDemoDataProvider {
     adminRecord: AdminAccountRecord,
     teachers: List<Teacher> = demoTeachers,
     courses: List<Course> = demoCourses,
+    students: List<UserProfile> = demoStudents,
     auditLogs: List<AdminAuditLog> = demoAuditLogs,
   ): DepartmentAdminDashboardSummary {
     val deptId = adminRecord.departmentId ?: "dep_se"
     val facId = adminRecord.facultyId ?: "fac_eng_tech"
     val fac = demoFaculties.firstOrNull { it.id == facId }
     val dept = demoDepartments.firstOrNull { it.id == deptId }
-    val deptStudents = demoStudents.filter { it.departmentId == deptId }
+    val deptStudents = students.filter { it.departmentId == deptId }
     val deptTeachers = teachers.filter { it.departmentId == deptId }
     val deptCourses = courses.filter { it.departmentId == deptId }
     val deptEvals = demoEvaluations.filter { it.departmentId == deptId }

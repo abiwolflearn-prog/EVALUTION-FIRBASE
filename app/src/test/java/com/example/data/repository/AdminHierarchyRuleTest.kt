@@ -39,8 +39,8 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
       val crsSeId = "crs_se_$suffix"
       val crsCsId = "crs_cs_$suffix"
 
-      // Sign in as verified Super Admin (bootstrapped admin email)
-      val superAdminUid = signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      // Sign in as verified Super Admin (seeded in /admins/{uid} via emulator bootstrap)
+      val superAdminUid = signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
       val adminRepo = AdminManagementRepository(firestore, auth)
       val userRepo = UserProfileRepository(firestore, auth)
 
@@ -58,7 +58,7 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
           id = superAdminUid,
           uid = superAdminUid,
           fullName = "WCU Super Admin",
-          email = UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL,
+          email = TEST_SUPER_ADMIN_EMAIL,
           role = UserProfile.ROLE_SUPER_ADMIN,
           facultyId = "WCU-SUPER-ADMIN",
           departmentId = "UNIVERSITY-WIDE",
@@ -117,9 +117,9 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
           .await()
       }
 
-      // Create two students: one in Software Engineering (deptSeId), one in Computer Science (deptCsId)
+      // Create two email-verified students: one in Software Engineering (deptSeId), one in Computer Science (deptCsId)
       val seStudentEmail = "stu_se_$suffix@wcu.edu.et"
-      val seStudentUid = signInTestUser(seStudentEmail)
+      val seStudentUid = signInVerifiedTestUser(seStudentEmail)
       withTimeout(DEFAULT_TIMEOUT_MS) {
         userRepo
           .createStudentProfile(
@@ -134,7 +134,7 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
       }
 
       val csStudentEmail = "stu_cs_$suffix@wcu.edu.et"
-      val csStudentUid = signInTestUser(csStudentEmail)
+      val csStudentUid = signInVerifiedTestUser(csStudentEmail)
       withTimeout(DEFAULT_TIMEOUT_MS) {
         userRepo
           .createStudentProfile(
@@ -153,7 +153,7 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
       val deptAdminUid = signInTestUser(deptAdminEmail)
 
       // Switch back to Super Admin session to provision the Department Admin record in /admins/{deptAdminUid}
-      signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
 
       // Scenario 2: Super Admin can create and assign a Department Admin without losing Super Admin session
       val createdDeptAdminRecord =
@@ -198,6 +198,15 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
             semesterId = semId,
             academicYear = "2026/27",
             actorRole = UserProfile.ROLE_SUPER_ADMIN,
+          )
+          .getOrThrow()
+
+        // Approve CS student as Super Admin
+        adminRepo
+          .reviewStudentAcademicRegistration(
+            studentUid = csStudentUid,
+            approve = true,
+            adminRecord = resolvedSuperAdminRecord,
           )
           .getOrThrow()
       }
@@ -309,8 +318,33 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
         crossDeptCourseResult.isFailure,
       )
 
-      // Have SE student and CS student each submit an evaluation in their respective department
-      signInTestUser(seStudentEmail)
+      // Department Admin approves own-department (SE) student and is blocked from approving CS student
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        val approvedSeStudent =
+          adminRepo
+            .reviewStudentAcademicRegistration(
+              studentUid = seStudentUid,
+              approve = true,
+              adminRecord = resolvedDeptAdmin,
+            )
+            .getOrThrow()
+        assertTrue(approvedSeStudent.isRegistrationApproved)
+
+        val crossDeptApprovalAttempt =
+          adminRepo.reviewStudentAcademicRegistration(
+            studentUid = csStudentUid,
+            approve = false,
+            rejectionReason = "Unauthorized cross-dept attempt",
+            adminRecord = resolvedDeptAdmin,
+          )
+        assertTrue(
+          "Department Admin must be blocked from reviewing students outside their department",
+          crossDeptApprovalAttempt.isFailure,
+        )
+      }
+
+      // Have approved email-verified SE student and CS student each submit an evaluation in their respective department
+      signInVerifiedTestUser(seStudentEmail)
       val seEvalId = TeacherEvaluation.buildCompositeId(seStudentUid, tchSeId, crsSeId, semId)
       withTimeout(DEFAULT_TIMEOUT_MS) {
         firestore
@@ -337,7 +371,7 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
           .await()
       }
 
-      signInTestUser(csStudentEmail)
+      signInVerifiedTestUser(csStudentEmail)
       val csEvalId = TeacherEvaluation.buildCompositeId(csStudentUid, tchCsId, crsCsId, semId)
       withTimeout(DEFAULT_TIMEOUT_MS) {
         firestore
@@ -453,7 +487,7 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
       val deptAdminEmail = "deact_admin_$suffix@wcu.edu.et"
       val deptAdminUid = signInTestUser(deptAdminEmail)
 
-      signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
       val adminRepo = AdminManagementRepository(firestore, auth)
       val userRepo = UserProfileRepository(firestore, auth)
 
@@ -534,6 +568,112 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
       assertTrue(
         "Inactive administrator must be denied Firestore writes by security rules",
         writeAttempt.isFailure,
+      )
+    }
+
+  @Test
+  fun `15 hardcoded email bypass is eliminated and super admin manages department admins without self or super admin mutation`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val facId = "fac_sec_$suffix"
+      val deptAId = "dep_sec_a_$suffix"
+      val deptBId = "dep_sec_b_$suffix"
+
+      val adminRepo = AdminManagementRepository(firestore, auth)
+      val userRepo = UserProfileRepository(firestore, auth)
+
+      // 1. Former hardcoded Super Admin email WITHOUT an explicit /admins/{uid} doc must be completely denied
+      signInVerifiedTestUser("abelbimrew868@gmail.com")
+      val unauthorizedAdminRecord =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          userRepo.resolveAdminAccountRecord().getOrThrow()
+        }
+      assertNull(
+        "Former hardcoded email without an explicit /admins/{uid} record must NOT resolve as admin",
+        unauthorizedAdminRecord,
+      )
+      val unauthorizedWrite =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.upsertFaculty(facId, "Unauthorized Faculty", "Must fail")
+        }
+      assertTrue(
+        "Former hardcoded email without /admins/{uid} must be blocked by Firestore rules",
+        unauthorizedWrite.isFailure,
+      )
+
+      // 2. Seed a real active Super Admin and second Super Admin, plus a candidate Department Admin UID
+      val deptAdminEmail = "dept_real_$suffix@wcu.edu.et"
+      val deptAdminUid = signInVerifiedTestUser(deptAdminEmail)
+      val secondSuperAdminUid = signInVerifiedAdminTestUser("second.super.$suffix@wcu.edu.et")
+      val superAdminUid = signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.upsertFaculty(facId, "College of Computing", "Computing").getOrThrow()
+        adminRepo.upsertDepartment(deptAId, "Software Engineering", facId, "SE").getOrThrow()
+        adminRepo.upsertDepartment(deptBId, "Information Systems", facId, "IS").getOrThrow()
+      }
+
+      // 3. Blank or synthetic target UID must be rejected (real Firebase Auth UID is mandatory)
+      val blankUidAttempt =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.createDepartmentAdminAccount(
+            targetUid = "",
+            fullName = "Missing UID Admin",
+            email = deptAdminEmail,
+            facultyId = facId,
+            departmentId = deptAId,
+          )
+        }
+      assertTrue("Blank Firebase Auth UID must be rejected", blankUidAttempt.isFailure)
+
+      // 4. Super Admin creates Department Admin, reassigns department, deactivates, and reactivates
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        val created =
+          adminRepo
+            .createDepartmentAdminAccount(
+              targetUid = deptAdminUid,
+              fullName = "Dr. Birhanu Tesfaye",
+              email = deptAdminEmail,
+              facultyId = facId,
+              departmentId = deptAId,
+            )
+            .getOrThrow()
+        assertEquals(deptAId, created.departmentId)
+        assertTrue(created.isActive)
+
+        val reassigned =
+          adminRepo
+            .updateDepartmentAdminAssignment(
+              targetAdminUid = deptAdminUid,
+              newFacultyId = facId,
+              newDepartmentId = deptBId,
+            )
+            .getOrThrow()
+        assertEquals(deptBId, reassigned.departmentId)
+
+        val deactivated =
+          adminRepo.setAdministratorActiveStatus(deptAdminUid, isActive = false).getOrThrow()
+        assertFalse(deactivated.isActive)
+
+        val reactivated =
+          adminRepo.setAdministratorActiveStatus(deptAdminUid, isActive = true).getOrThrow()
+        assertTrue(reactivated.isActive)
+      }
+
+      // 5. Super Admin cannot deactivate self or modify another Super Admin
+      val selfDeactivate =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.setAdministratorActiveStatus(superAdminUid, isActive = false)
+        }
+      assertTrue("Super Admin must not be allowed to deactivate self", selfDeactivate.isFailure)
+
+      val otherSuperDeactivate =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.setAdministratorActiveStatus(secondSuperAdminUid, isActive = false)
+        }
+      assertTrue(
+        "Super Admin must not be allowed to modify another Super Admin",
+        otherSuperDeactivate.isFailure,
       )
     }
 

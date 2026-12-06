@@ -10,6 +10,7 @@ import com.example.R
 import com.example.data.model.StudentDashboardSummary
 import com.example.data.model.UserProfile
 import com.example.data.repository.StudentDashboardRepository
+import com.example.data.repository.UserProfileRepository
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +34,7 @@ sealed interface StudentDashboardUiState {
 class StudentDashboardViewModel(
   private val initialProfile: UserProfile,
   private val repository: StudentDashboardRepository,
+  private val userProfileRepository: UserProfileRepository,
 ) : ViewModel() {
 
   private val _uiState = MutableStateFlow<StudentDashboardUiState>(StudentDashboardUiState.Loading)
@@ -184,6 +186,48 @@ class StudentDashboardViewModel(
     }
   }
 
+  private val _isResubmittingProfile = MutableStateFlow(false)
+  val isResubmittingProfile: StateFlow<Boolean> = _isResubmittingProfile.asStateFlow()
+
+  fun resubmitAcademicRegistration(
+    fullName: String,
+    studentId: String,
+    facultyId: String,
+    departmentId: String,
+    yearOfStudy: Int,
+    academicYear: String,
+    semester: String,
+  ) {
+    viewModelScope.launch {
+      _isResubmittingProfile.value = true
+      _submissionFeedback.value = null
+
+      val result =
+        userProfileRepository.resubmitRejectedAcademicProfile(
+          fullName = fullName,
+          studentId = studentId,
+          facultyId = facultyId,
+          departmentId = departmentId,
+          yearOfStudy = yearOfStudy,
+          academicYear = academicYear,
+          semester = semester,
+        )
+
+      _isResubmittingProfile.value = false
+      result
+        .onSuccess {
+          _submissionFeedback.value =
+            true to
+              "Academic details resubmitted successfully. Your status is now PENDING administrator review."
+          refreshDashboard()
+        }
+        .onFailure { err ->
+          _submissionFeedback.value =
+            false to (err.localizedMessage ?: "Failed to resubmit academic registration.")
+        }
+    }
+  }
+
   companion object {
     fun provideFactory(profile: UserProfile): ViewModelProvider.Factory = viewModelFactory {
       initializer {
@@ -196,6 +240,7 @@ class StudentDashboardViewModel(
         StudentDashboardViewModel(
           initialProfile = profile,
           repository = StudentDashboardRepository(db),
+          userProfileRepository = UserProfileRepository(db),
         )
       }
     }

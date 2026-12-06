@@ -53,6 +53,38 @@ class AdminManagementRepository(
   }
 
   /**
+   * Verifies against `/admins/{callerUid}` that the current authenticated caller is an active `super_admin`.
+   * Enforces defense-in-depth alongside Firestore Security Rules and Cloud Functions.
+   */
+  private suspend fun requireActiveSuperAdminCaller(): String {
+    val callerUid = requireUserId()
+    val snap =
+      try {
+        db.collection(COLLECTION_ADMINS).document(callerUid).get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, "$COLLECTION_ADMINS/$callerUid")
+        throw SecurityException("Super Admin authorization verification failed.", e)
+      }
+    val record =
+      if (snap.exists()) {
+        snap.toObject(
+          AdminAccountRecord::class.java,
+          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+        )
+      } else {
+        null
+      }
+    if (record == null || !record.isActive || !record.isSuperAdmin) {
+      throw SecurityException(
+        "Access denied: Only an active SUPER_ADMIN with a valid /admins/{uid} record can manage administrators."
+      )
+    }
+    return callerUid
+  }
+
+  /**
    * Appends an immutable administrator activity record to `/audit_logs/{logId}` using `FieldValue.serverTimestamp()`.
    */
   suspend fun recordAuditLog(
@@ -181,12 +213,14 @@ class AdminManagementRepository(
   }
 
   /**
-   * Provisions a Department Admin authorization record at `/admins/{targetUid}`.
+   * Authorizes a Department Admin record at `/admins/{targetUid}`.
    *
    * SECURITY INVARIANT:
+   * - Requires an explicit active `super_admin` record for the caller in `/admins/{callerUid}`.
+   * - Requires a real Firebase Auth UID (`targetUid`); never generates synthetic client UIDs.
    * - Never signs in as the new administrator on the client (never replaces the active Super Admin session).
-   * - Enforced by `firestore.rules` so ONLY an active `super_admin` can create `/admins/{targetUid}`,
-   *   with server-side validation that `departmentId` exists and belongs to `facultyId`.
+   * - Enforced by `firestore.rules` so ONLY an active `super_admin` can create `/admins/{targetUid}`
+   *   with `role == "department_admin"` and a validated `facultyId` + `departmentId` relationship.
    */
   suspend fun createDepartmentAdminAccount(
     targetUid: String,
@@ -195,12 +229,12 @@ class AdminManagementRepository(
     facultyId: String,
     departmentId: String,
   ): Result<AdminAccountRecord> = runCatching {
-    val callerUid = requireUserId()
-    val cleanTargetUid =
-      targetUid.trim().ifBlank {
-        "dept_admin_${email.substringBefore("@").replace(Regex("[^a-zA-Z0-9_\\-]"), "_")}_${UUID.randomUUID().toString().take(6)}"
-      }
+    val callerUid = requireActiveSuperAdminCaller()
+    val cleanTargetUid = targetUid.trim()
 
+    require(cleanTargetUid.length in 6..128 && cleanTargetUid.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
+      "A valid Firebase Auth UID (6–128 alphanumeric, '_' or '-' characters) is required to authorize a real Department Admin."
+    }
     require(cleanTargetUid != callerUid) {
       "Super Admin cannot overwrite their own authorization record."
     }
@@ -209,12 +243,32 @@ class AdminManagementRepository(
     require(facultyId.isNotBlank()) { "Faculty assignment is required." }
     require(departmentId.isNotBlank()) { "Department assignment is required." }
 
+    val normalizedEmail = email.trim().lowercase()
     val docRef = db.collection(COLLECTION_ADMINS).document(cleanTargetUid)
+
+    val existingTargetSnap =
+      try {
+        docRef.get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        null
+      }
+    if (existingTargetSnap != null && existingTargetSnap.exists()) {
+      val existingRole = existingTargetSnap.getString("role")
+      if (existingRole == UserProfile.ROLE_SUPER_ADMIN) {
+        throw SecurityException("Cannot overwrite an existing SUPER_ADMIN authorization record.")
+      }
+      throw IllegalStateException(
+        "Administrator record /admins/$cleanTargetUid already exists. Use Activate/Deactivate or Change Department instead."
+      )
+    }
+
     val payload =
       mapOf(
         "uid" to cleanTargetUid,
         "fullName" to fullName.trim(),
-        "email" to email.trim(),
+        "email" to normalizedEmail,
         "role" to UserProfile.ROLE_DEPARTMENT_ADMIN,
         "facultyId" to facultyId.trim(),
         "departmentId" to departmentId.trim(),
@@ -232,7 +286,7 @@ class AdminManagementRepository(
         action = "CREATE_DEPARTMENT_ADMIN",
         targetCollection = COLLECTION_ADMINS,
         targetDocumentId = cleanTargetUid,
-        details = "Created Department Admin ${email.trim()} assigned to $departmentId ($facultyId)",
+        details = "Authorized Department Admin $normalizedEmail ($cleanTargetUid) assigned to $departmentId ($facultyId)",
       )
       val snap = docRef.get().await()
       snap.toObject(
@@ -241,7 +295,7 @@ class AdminManagementRepository(
       ) ?: AdminAccountRecord(
         uid = cleanTargetUid,
         fullName = fullName.trim(),
-        email = email.trim(),
+        email = normalizedEmail,
         role = UserProfile.ROLE_DEPARTMENT_ADMIN,
         facultyId = facultyId.trim(),
         departmentId = departmentId.trim(),
@@ -257,45 +311,51 @@ class AdminManagementRepository(
   }
 
   /**
-   * Activates or deactivates an administrator account in `/admins/{targetAdminUid}`.
-   * Only callable by a verified Super Admin.
+   * Activates or deactivates a Department Admin account in `/admins/{targetAdminUid}`.
+   * Only callable by a verified active Super Admin; never modifies self or any Super Admin record.
    */
   suspend fun setAdministratorActiveStatus(
     targetAdminUid: String,
     isActive: Boolean,
   ): Result<AdminAccountRecord> = runCatching {
-    requireUserId()
-    val docRef = db.collection(COLLECTION_ADMINS).document(targetAdminUid.trim())
+    val callerUid = requireActiveSuperAdminCaller()
+    val cleanTargetUid = targetAdminUid.trim()
+    require(cleanTargetUid.isNotBlank()) { "Target administrator UID is required." }
+    require(cleanTargetUid != callerUid) {
+      "Super Admin cannot deactivate or modify their own active status."
+    }
+
+    val docRef = db.collection(COLLECTION_ADMINS).document(cleanTargetUid)
     try {
       val existingSnap = docRef.get().await()
       val existing =
         existingSnap.toObject(
           AdminAccountRecord::class.java,
           DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        ) ?: throw IllegalStateException("Administrator record $targetAdminUid not found.")
+        ) ?: throw IllegalStateException("Administrator record $cleanTargetUid not found.")
 
-      val updates =
-        mapOf(
-          "uid" to existing.uid,
-          "fullName" to existing.fullName,
-          "email" to existing.email,
-          "role" to existing.role,
-          "facultyId" to existing.facultyId,
-          "departmentId" to existing.departmentId,
-          "isActive" to isActive,
-          "createdBy" to existing.createdBy,
-          "createdAt" to (existing.createdAt ?: FieldValue.serverTimestamp()),
-          "updatedAt" to FieldValue.serverTimestamp(),
+      if (existing.role != UserProfile.ROLE_DEPARTMENT_ADMIN) {
+        throw SecurityException(
+          "Only department_admin records can be activated or deactivated from the Super Admin console."
         )
-      docRef.set(updates).await()
+      }
+
+      docRef
+        .update(
+          mapOf(
+            "isActive" to isActive,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
 
       recordAuditLog(
         actorRole = UserProfile.ROLE_SUPER_ADMIN,
         assignedDepartmentId = "",
         action = if (isActive) "ACTIVATE_ADMIN" else "DEACTIVATE_ADMIN",
         targetCollection = COLLECTION_ADMINS,
-        targetDocumentId = targetAdminUid.trim(),
-        details = "${if (isActive) "Activated" else "Deactivated"} administrator ${existing.email}",
+        targetDocumentId = cleanTargetUid,
+        details = "${if (isActive) "Activated" else "Deactivated"} Department Admin ${existing.email} ($cleanTargetUid)",
       )
 
       val refreshed = docRef.get().await()
@@ -313,52 +373,65 @@ class AdminManagementRepository(
 
   /**
    * Updates the assigned faculty and department of a Department Admin in `/admins/{targetAdminUid}`.
-   * Only callable by a verified Super Admin.
+   * Only callable by a verified active Super Admin; never modifies self or any Super Admin record.
    */
   suspend fun updateDepartmentAdminAssignment(
     targetAdminUid: String,
     newFacultyId: String,
     newDepartmentId: String,
   ): Result<AdminAccountRecord> = runCatching {
-    requireUserId()
-    val docRef = db.collection(COLLECTION_ADMINS).document(targetAdminUid.trim())
+    val callerUid = requireActiveSuperAdminCaller()
+    val cleanTargetUid = targetAdminUid.trim()
+    val cleanFacultyId = newFacultyId.trim()
+    val cleanDepartmentId = newDepartmentId.trim()
+
+    require(cleanTargetUid.isNotBlank()) { "Target administrator UID is required." }
+    require(cleanTargetUid != callerUid) {
+      "Super Admin cannot reassign their own authorization record."
+    }
+    require(cleanFacultyId.isNotBlank() && cleanDepartmentId.isNotBlank()) {
+      "Both Faculty and Department must be selected."
+    }
+
+    val docRef = db.collection(COLLECTION_ADMINS).document(cleanTargetUid)
     try {
       val existingSnap = docRef.get().await()
       val existing =
         existingSnap.toObject(
           AdminAccountRecord::class.java,
           DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        ) ?: throw IllegalStateException("Administrator record $targetAdminUid not found.")
+        ) ?: throw IllegalStateException("Administrator record $cleanTargetUid not found.")
 
-      val updates =
-        mapOf(
-          "uid" to existing.uid,
-          "fullName" to existing.fullName,
-          "email" to existing.email,
-          "role" to UserProfile.ROLE_DEPARTMENT_ADMIN,
-          "facultyId" to newFacultyId.trim(),
-          "departmentId" to newDepartmentId.trim(),
-          "isActive" to existing.isActive,
-          "createdBy" to existing.createdBy,
-          "createdAt" to (existing.createdAt ?: FieldValue.serverTimestamp()),
-          "updatedAt" to FieldValue.serverTimestamp(),
+      if (existing.role != UserProfile.ROLE_DEPARTMENT_ADMIN) {
+        throw SecurityException(
+          "Only department_admin records can be reassigned to a department."
         )
-      docRef.set(updates).await()
+      }
+
+      docRef
+        .update(
+          mapOf(
+            "facultyId" to cleanFacultyId,
+            "departmentId" to cleanDepartmentId,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
 
       recordAuditLog(
         actorRole = UserProfile.ROLE_SUPER_ADMIN,
         assignedDepartmentId = "",
         action = "UPDATE_ADMIN_ASSIGNMENT",
         targetCollection = COLLECTION_ADMINS,
-        targetDocumentId = targetAdminUid.trim(),
-        details = "Reassigned ${existing.email} to department $newDepartmentId ($newFacultyId)",
+        targetDocumentId = cleanTargetUid,
+        details = "Reassigned Department Admin ${existing.email} ($cleanTargetUid) to department $cleanDepartmentId ($cleanFacultyId)",
       )
 
       val refreshed = docRef.get().await()
       refreshed.toObject(
         AdminAccountRecord::class.java,
         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-      ) ?: existing.copy(facultyId = newFacultyId.trim(), departmentId = newDepartmentId.trim())
+      ) ?: existing.copy(facultyId = cleanFacultyId, departmentId = cleanDepartmentId)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -620,6 +693,109 @@ class AdminManagementRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.WRITE, docRef.path)
+      throw e
+    }
+  }
+
+  /**
+   * Approves or rejects a student's academic registration in `/users/{studentUid}`.
+   * - Super Admin can review any student across all departments.
+   * - Department Admin can review ONLY students assigned to their own `departmentId`.
+   * - Writes only `registrationStatus`, `rejectionReason`, and `updatedAt`, and logs an audit record.
+   */
+  suspend fun reviewStudentAcademicRegistration(
+    studentUid: String,
+    approve: Boolean,
+    rejectionReason: String = "",
+    adminRecord: AdminAccountRecord,
+  ): Result<UserProfile> = runCatching {
+    requireUserId()
+    if (!adminRecord.isActive || (!adminRecord.isSuperAdmin && !adminRecord.isDepartmentAdmin)) {
+      throw SecurityException("Only active authorized administrators can review student registrations.")
+    }
+
+    val cleanStudentUid = studentUid.trim()
+    require(cleanStudentUid.isNotBlank()) { "Student UID is required." }
+
+    val docRef = db.collection(COLLECTION_USERS).document(cleanStudentUid)
+    val snapshot =
+      try {
+        docRef.get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, docRef.path)
+        throw e
+      }
+
+    val existing =
+      snapshot.toObject(
+        UserProfile::class.java,
+        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+      ) ?: throw IllegalStateException("Student profile /users/$cleanStudentUid not found.")
+
+    if (existing.role != UserProfile.ROLE_STUDENT) {
+      throw SecurityException("Only student academic registrations can be approved or rejected.")
+    }
+
+    if (adminRecord.isDepartmentAdmin) {
+      val assignedDept = adminRecord.departmentId.orEmpty()
+      if (assignedDept.isBlank() || existing.departmentId != assignedDept) {
+        throw SecurityException(
+          "Department Admin ($assignedDept) can only review students in their assigned department."
+        )
+      }
+    }
+
+    val newStatus = if (approve) UserProfile.STATUS_APPROVED else UserProfile.STATUS_REJECTED
+    val cleanReason =
+      if (approve) {
+        ""
+      } else {
+        rejectionReason.trim().take(500).ifBlank {
+          "Please verify and resubmit your Student ID, Faculty, Department, Academic Year, and Semester."
+        }
+      }
+
+    val updates =
+      mapOf<String, Any>(
+        "registrationStatus" to newStatus,
+        "rejectionReason" to cleanReason,
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+
+    try {
+      docRef.update(updates).await()
+      val actorRole =
+        if (adminRecord.isDepartmentAdmin) UserProfile.ROLE_DEPARTMENT_ADMIN
+        else UserProfile.ROLE_SUPER_ADMIN
+      val assignedDeptForLog =
+        if (adminRecord.isDepartmentAdmin) adminRecord.departmentId.orEmpty() else ""
+      recordAuditLog(
+        actorRole = actorRole,
+        assignedDepartmentId = assignedDeptForLog,
+        action = if (approve) "APPROVE_STUDENT_REGISTRATION" else "REJECT_STUDENT_REGISTRATION",
+        targetCollection = COLLECTION_USERS,
+        targetDocumentId = cleanStudentUid,
+        details =
+          if (approve) {
+            "Approved student ${existing.studentId} (${existing.email}) in ${existing.departmentId}"
+          } else {
+            "Rejected student ${existing.studentId} (${existing.email}) in ${existing.departmentId}: $cleanReason"
+          },
+      )
+      val refreshed = docRef.get().await()
+      refreshed.toObject(
+        UserProfile::class.java,
+        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+      ) ?: existing.copy(
+        registrationStatus = newStatus,
+        rejectionReason = cleanReason,
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docRef.path)
       throw e
     }
   }
@@ -975,7 +1151,7 @@ class AdminManagementRepository(
       }
     }
 
-    // 2. Fetch trusted /admins/{uid} document
+    // 2. Fetch trusted /admins/{uid} document (strictly required; no hardcoded email bypasses)
     val adminRecord =
       try {
         val adminSnap = db.collection(COLLECTION_ADMINS).document(callerUid).get().await()
@@ -990,31 +1166,26 @@ class AdminManagementRepository(
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        // In firestore.rules, /admins/{uid} get is denied if the record does not exist or isActive == false
-        val isBootstrapped =
-          currentUser.email == BOOTSTRAPPED_SUPER_ADMIN_EMAIL && currentUser.isEmailVerified
-        if (!isBootstrapped) {
-          throw SecurityException(
-            "Export access denied: Active administrator authorization record (/admins/$callerUid) is required.",
-            e,
-          )
-        }
-        null
+        throw SecurityException(
+          "Export access denied: Active administrator authorization record (/admins/$callerUid) is required.",
+          e,
+        )
       }
 
-    if (adminRecord != null && !adminRecord.isActive) {
+    if (adminRecord == null) {
+      throw SecurityException(
+        "Export access denied: No trusted /admins/$callerUid authorization record exists."
+      )
+    }
+
+    if (!adminRecord.isActive) {
       throw SecurityException(
         "Export access denied: Administrator account ($callerUid) is deactivated."
       )
     }
 
-    val isBootstrappedSuperAdmin =
-      currentUser.email == BOOTSTRAPPED_SUPER_ADMIN_EMAIL &&
-        currentUser.isEmailVerified &&
-        (adminRecord == null || adminRecord.isActive)
-
-    val isSuperAdmin = (adminRecord?.isSuperAdmin == true) || isBootstrappedSuperAdmin
-    val isDepartmentAdmin = !isSuperAdmin && (adminRecord?.isDepartmentAdmin == true)
+    val isSuperAdmin = adminRecord.isSuperAdmin
+    val isDepartmentAdmin = !isSuperAdmin && adminRecord.isDepartmentAdmin
 
     if (!isSuperAdmin && !isDepartmentAdmin) {
       throw SecurityException(
@@ -1190,7 +1361,6 @@ class AdminManagementRepository(
     const val COLLECTION_SEMESTERS = "semesters"
     const val COLLECTION_EVALUATIONS = "evaluations"
     const val ACTION_EXPORT_EVALUATION_REPORT = "EXPORT_EVALUATION_REPORT"
-    const val BOOTSTRAPPED_SUPER_ADMIN_EMAIL = "abelbimrew868@gmail.com"
 
     fun classifyRating(score: Double, evaluationCount: Int): String {
       if (evaluationCount <= 0 || score <= 0.0) return "No Submissions Yet"

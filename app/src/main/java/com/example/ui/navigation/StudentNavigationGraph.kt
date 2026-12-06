@@ -2,8 +2,11 @@ package com.example.ui.navigation
 
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -11,6 +14,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.data.model.UserProfile
+import com.example.ui.student.StudentDashboardUiState
 import com.example.ui.student.StudentDashboardViewModel
 import com.example.ui.student.StudentPortalScreen
 import com.example.ui.student.TeacherEvaluationFormScreen
@@ -22,6 +26,7 @@ import com.example.ui.student.TeacherEvaluationFormScreen
  *
  * Strictly requires a verified active Student profile (`role == "student"`).
  * Administrators never enter this graph or receive student evaluation permissions.
+ * Department teacher lists and evaluation routes remain locked until `registrationStatus == "APPROVED"`.
  */
 @Composable
 fun StudentNavigationGraph(
@@ -34,8 +39,13 @@ fun StudentNavigationGraph(
   onSendVerification: () -> Unit,
   onSignOut: () -> Unit,
 ) {
-  require(profile.isStudentRole && profile.role == UserProfile.ROLE_STUDENT && !profile.isAdminRole) {
-    "Unauthorized access to StudentNavigationGraph: user role '${profile.role}' is not a verified student."
+  require(
+    profile.isStudentRole &&
+      profile.role == UserProfile.ROLE_STUDENT &&
+      !profile.isAdminRole &&
+      emailVerified,
+  ) {
+    "Unauthorized access to StudentNavigationGraph: user role '${profile.role}' must be an email-verified student."
   }
 
   val navController = rememberNavController()
@@ -44,6 +54,9 @@ fun StudentNavigationGraph(
       key = "student_dashboard_${profile.uid}",
       factory = StudentDashboardViewModel.provideFactory(profile),
     )
+  val dashboardState by dashboardViewModel.uiState.collectAsStateWithLifecycle()
+  val liveProfile = (dashboardState as? StudentDashboardUiState.Success)?.summary?.profile ?: profile
+  val canAccessEvaluations = emailVerified && liveProfile.isRegistrationApproved
 
   NavHost(
     navController = navController,
@@ -64,13 +77,15 @@ fun StudentNavigationGraph(
         onSendVerification = onSendVerification,
         onSignOut = onSignOut,
         onNavigateToTeacherEvaluation = { courseId, teacherId ->
-          navController.navigate(WcuRoutes.teacherEvaluationRoute(courseId, teacherId))
+          if (canAccessEvaluations) {
+            navController.navigate(WcuRoutes.teacherEvaluationRoute(courseId, teacherId))
+          }
         },
         dashboardViewModel = dashboardViewModel,
       )
     }
 
-    // Section 7: Interactive 6-Category, 18-Question Teacher Evaluation Form
+    // Section 7: Interactive 6-Category, 18-Question Teacher Evaluation Form (APPROVED students only)
     composable(
       route = WcuRoutes.ROUTE_TEACHER_EVALUATION_WITH_ARGS,
       arguments =
@@ -79,15 +94,21 @@ fun StudentNavigationGraph(
           navArgument("teacherId") { type = NavType.StringType },
         ),
     ) { backStackEntry ->
-      val courseId = backStackEntry.arguments?.getString("courseId").orEmpty()
-      val teacherId = backStackEntry.arguments?.getString("teacherId").orEmpty()
-      TeacherEvaluationFormScreen(
-        studentProfile = profile,
-        courseId = courseId,
-        teacherId = teacherId,
-        dashboardViewModel = dashboardViewModel,
-        onBackToDashboard = { navController.popBackStack() },
-      )
+      if (!canAccessEvaluations) {
+        LaunchedEffect(Unit) {
+          navController.popBackStack()
+        }
+      } else {
+        val courseId = backStackEntry.arguments?.getString("courseId").orEmpty()
+        val teacherId = backStackEntry.arguments?.getString("teacherId").orEmpty()
+        TeacherEvaluationFormScreen(
+          studentProfile = liveProfile,
+          courseId = courseId,
+          teacherId = teacherId,
+          dashboardViewModel = dashboardViewModel,
+          onBackToDashboard = { navController.popBackStack() },
+        )
+      }
     }
   }
 }

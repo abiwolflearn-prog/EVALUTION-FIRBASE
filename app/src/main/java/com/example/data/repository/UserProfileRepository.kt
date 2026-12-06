@@ -40,7 +40,10 @@ class UserProfileRepository(
 
   /**
    * Creates a verified student profile in `/users/{uid}`.
-   * Enforces `role = "student"` on client registration — never allows self-assigned admin privileges.
+   * Enforces:
+   * - Official Wachemo University email ending in `@wcu.edu.et`
+   * - `role = "student"` on client registration — never allows self-assigned admin privileges
+   * - `registrationStatus = "PENDING"` by default — students cannot self-approve
    */
   suspend fun createStudentProfile(
     fullName: String,
@@ -49,20 +52,32 @@ class UserProfileRepository(
     facultyId: String,
     departmentId: String,
     yearOfStudy: Int = 1,
+    academicYear: String = DEFAULT_ACADEMIC_YEAR,
+    semester: String = DEFAULT_SEMESTER,
   ): Result<UserProfile> = runCatching {
     val uid = requireUserId()
     val trimmedName = fullName.trim()
-    val trimmedEmail = email.trim()
+    val trimmedEmail = email.trim().lowercase()
     val normalizedStudentId = studentId.trim().uppercase()
+    val trimmedAcademicYear = academicYear.trim()
+    val trimmedSemester = semester.trim()
 
     require(trimmedName.length >= 2) { "Full name must be at least 2 characters." }
-    require(trimmedEmail.contains("@")) { "A valid email address is required." }
+    require(UserProfile.isWcuUniversityEmail(trimmedEmail)) {
+      "Only official Wachemo University email addresses ending in @wcu.edu.et are accepted."
+    }
     require(normalizedStudentId.startsWith("WCU/") || normalizedStudentId.startsWith("WCU-")) {
       "Student ID must follow official WCU format (e.g., WCU/1420/16)."
     }
     require(facultyId.isNotBlank()) { "Faculty selection is required." }
     require(departmentId.isNotBlank()) { "Department selection is required." }
     require(yearOfStudy in 1..7) { "Year of study must be between 1 and 7." }
+    require(trimmedAcademicYear.length in 4..30) {
+      "Academic year is required (e.g., 2026/27)."
+    }
+    require(trimmedSemester.length in 2..40) {
+      "Academic semester is required (e.g., Semester I)."
+    }
 
     val docRef = db.collection(COLLECTION_USERS).document(uid)
     val payload =
@@ -75,6 +90,10 @@ class UserProfileRepository(
         "facultyId" to facultyId.trim(),
         "departmentId" to departmentId.trim(),
         "yearOfStudy" to yearOfStudy,
+        "academicYear" to trimmedAcademicYear,
+        "semester" to trimmedSemester,
+        "registrationStatus" to UserProfile.STATUS_PENDING,
+        "rejectionReason" to "",
         "isActive" to true,
         "createdAt" to FieldValue.serverTimestamp(),
         "updatedAt" to FieldValue.serverTimestamp(),
@@ -96,6 +115,10 @@ class UserProfileRepository(
         facultyId = facultyId.trim(),
         departmentId = departmentId.trim(),
         yearOfStudy = yearOfStudy,
+        academicYear = trimmedAcademicYear,
+        semester = trimmedSemester,
+        registrationStatus = UserProfile.STATUS_PENDING,
+        rejectionReason = "",
         isActive = true,
       )
     } catch (e: CancellationException) {
@@ -217,9 +240,97 @@ class UserProfileRepository(
   }
 
   /**
-   * Resolves the trusted Administrator Authorization Record from `/admins/{uid}` or verified bootstrapped Super Admin.
-   * Never trusts client-supplied role, facultyId, or departmentId.
-   * If `/admins/{uid}` has `isActive == false`, returns `null` (immediately revoking admin access).
+   * Allows a student whose academic registration was `REJECTED` to correct their academic
+   * information and resubmit for administrator review, resetting `registrationStatus` to `PENDING`
+   * and clearing `rejectionReason`. Students can never self-approve.
+   */
+  suspend fun resubmitRejectedAcademicProfile(
+    fullName: String,
+    studentId: String,
+    facultyId: String,
+    departmentId: String,
+    yearOfStudy: Int,
+    academicYear: String,
+    semester: String,
+  ): Result<UserProfile> = runCatching {
+    val uid = requireUserId()
+    val trimmedName = fullName.trim()
+    val normalizedStudentId = studentId.trim().uppercase()
+    val trimmedAcademicYear = academicYear.trim()
+    val trimmedSemester = semester.trim()
+
+    require(trimmedName.length >= 2) { "Full name must be at least 2 characters." }
+    require(normalizedStudentId.startsWith("WCU/") || normalizedStudentId.startsWith("WCU-")) {
+      "Student ID must follow official WCU format (e.g., WCU/1420/16)."
+    }
+    require(facultyId.isNotBlank()) { "Faculty selection is required." }
+    require(departmentId.isNotBlank()) { "Department selection is required." }
+    require(yearOfStudy in 1..7) { "Year of study must be between 1 and 7." }
+    require(trimmedAcademicYear.length in 4..30) { "Academic year is required (e.g., 2026/27)." }
+    require(trimmedSemester.length in 2..40) { "Academic semester is required (e.g., Semester I)." }
+
+    val docRef = db.collection(COLLECTION_USERS).document(uid)
+    val existingSnap = docRef.get().await()
+    val existing =
+      existingSnap.toObject(
+        UserProfile::class.java,
+        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+      ) ?: throw IllegalStateException("Student profile /users/$uid not found.")
+
+    if (!existing.isRegistrationRejected) {
+      throw IllegalStateException(
+        "Only rejected academic registrations can be corrected and resubmitted."
+      )
+    }
+
+    val updates =
+      mapOf<String, Any>(
+        "fullName" to trimmedName,
+        "studentId" to normalizedStudentId,
+        "facultyId" to facultyId.trim(),
+        "departmentId" to departmentId.trim(),
+        "yearOfStudy" to yearOfStudy,
+        "academicYear" to trimmedAcademicYear,
+        "semester" to trimmedSemester,
+        "registrationStatus" to UserProfile.STATUS_PENDING,
+        "rejectionReason" to "",
+        "updatedAt" to FieldValue.serverTimestamp(),
+      )
+
+    try {
+      docRef.update(updates).await()
+      val refreshed = docRef.get().await()
+      refreshed.toObject(
+        UserProfile::class.java,
+        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+      ) ?: existing.copy(
+        fullName = trimmedName,
+        studentId = normalizedStudentId,
+        facultyId = facultyId.trim(),
+        departmentId = departmentId.trim(),
+        yearOfStudy = yearOfStudy,
+        academicYear = trimmedAcademicYear,
+        semester = trimmedSemester,
+        registrationStatus = UserProfile.STATUS_PENDING,
+        rejectionReason = "",
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+      throw e
+    }
+  }
+
+  /**
+   * Resolves the trusted Administrator Authorization Record strictly from `/admins/{uid}`.
+   * Never trusts client-supplied role, facultyId, departmentId, or hardcoded email bypasses.
+   *
+   * Requirements:
+   * - `/admins/{uid}` document must exist and have `isActive == true`.
+   * - `role` must be explicitly `super_admin` or `department_admin`.
+   * - `department_admin` must have non-blank `facultyId` and `departmentId`.
+   * - Returns `null` for missing, inactive, or malformed records (immediately denying/revoking admin access).
    */
   suspend fun resolveAdminAccountRecord(): Result<AdminAccountRecord?> = runCatching {
     val currentUser =
@@ -237,42 +348,26 @@ class UserProfileRepository(
         null
       }
 
-    if (adminDocSnapshot != null && adminDocSnapshot.exists()) {
-      val parsed =
-        adminDocSnapshot.toObject(
-          AdminAccountRecord::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        )
-      if (parsed == null || !parsed.isActive) {
-        return@runCatching null
-      }
-      val normalizedRole =
-        when (parsed.role) {
-          UserProfile.ROLE_DEPARTMENT_ADMIN -> UserProfile.ROLE_DEPARTMENT_ADMIN
-          else -> UserProfile.ROLE_SUPER_ADMIN
-        }
-      return@runCatching parsed.copy(
-        uid = uid,
-        role = normalizedRole,
-      )
+    if (adminDocSnapshot == null || !adminDocSnapshot.exists()) {
+      return@runCatching null
     }
 
-    val isBootstrappedVerifiedSuperAdmin =
-      currentUser.email == BOOTSTRAPPED_ADMIN_EMAIL && currentUser.isEmailVerified
-    if (isBootstrappedVerifiedSuperAdmin) {
-      return@runCatching AdminAccountRecord(
-        uid = uid,
-        fullName = currentUser.displayName ?: "University Super Administrator",
-        email = currentUser.email.orEmpty(),
-        role = UserProfile.ROLE_SUPER_ADMIN,
-        facultyId = null,
-        departmentId = null,
-        isActive = true,
-        createdBy = "system_bootstrap",
-      )
+    val parsed =
+      adminDocSnapshot.toObject(
+        AdminAccountRecord::class.java,
+        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+      ) ?: return@runCatching null
+
+    if (!parsed.isActive) {
+      return@runCatching null
     }
 
-    null
+    val normalized = parsed.copy(uid = uid)
+    when {
+      normalized.isSuperAdmin -> normalized
+      normalized.isDepartmentAdmin -> normalized
+      else -> null
+    }
   }
 
   /**
@@ -287,6 +382,7 @@ class UserProfileRepository(
   companion object {
     const val COLLECTION_USERS = "users"
     const val COLLECTION_ADMINS = "admins"
-    const val BOOTSTRAPPED_ADMIN_EMAIL = "abelbimrew868@gmail.com"
+    const val DEFAULT_ACADEMIC_YEAR = "2026/27"
+    const val DEFAULT_SEMESTER = "Semester I"
   }
 }

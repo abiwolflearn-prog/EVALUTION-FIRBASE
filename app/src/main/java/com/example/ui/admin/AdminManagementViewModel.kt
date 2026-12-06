@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.export.EvaluationReportExporter
 import com.example.data.model.AdminAccountRecord
@@ -43,6 +44,7 @@ sealed interface DepartmentAdminUiState {
 
 class AdminManagementViewModel(
   private val repository: AdminManagementRepository,
+  private val demoModeEnabled: Boolean = BuildConfig.DEBUG,
 ) : ViewModel() {
 
   private val _superAdminUiState =
@@ -72,6 +74,7 @@ class AdminManagementViewModel(
   private var demoDepartments = WcuDemoDataProvider.demoDepartments
   private var demoTeachers = WcuDemoDataProvider.demoTeachers
   private var demoCourses = WcuDemoDataProvider.demoCourses
+  private var demoStudents = WcuDemoDataProvider.demoStudents
   private var demoAuditLogs = WcuDemoDataProvider.demoAuditLogs
 
   fun clearActionBanner() {
@@ -93,6 +96,7 @@ class AdminManagementViewModel(
               departments = demoDepartments,
               teachers = demoTeachers,
               courses = demoCourses,
+              students = demoStudents,
               administrators = demoAdmins,
               auditLogs = demoAuditLogs,
             )
@@ -123,6 +127,7 @@ class AdminManagementViewModel(
               adminRecord = adminRecord,
               teachers = demoTeachers,
               courses = demoCourses,
+              students = demoStudents,
               auditLogs = demoAuditLogs,
             )
           )
@@ -152,14 +157,14 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
         val newUid =
           targetUid.trim().ifBlank { "demo_dept_admin_${UUID.randomUUID().toString().take(6)}" }
         val newRecord =
           AdminAccountRecord(
             uid = newUid,
             fullName = fullName.trim(),
-            email = email.trim(),
+            email = email.trim().lowercase(),
             role = UserProfile.ROLE_DEPARTMENT_ADMIN,
             facultyId = facultyId,
             departmentId = departmentId,
@@ -170,6 +175,12 @@ class AdminManagementViewModel(
         _actionBanner.value =
           false to "Demo Department Admin (${newRecord.email}) created and assigned to $departmentId."
         loadSuperAdminDashboard(adminProfile)
+        return@launch
+      }
+
+      if (targetUid.trim().length < 6) {
+        _actionBanner.value =
+          true to "Please enter the administrator's real Firebase Auth UID (from Google Sign-In or Firebase Console)."
         return@launch
       }
 
@@ -185,13 +196,13 @@ class AdminManagementViewModel(
         .onSuccess { created ->
           _isMutating.value = false
           _actionBanner.value =
-            false to "Department Admin (${created.email}) created and assigned to ${created.departmentId}."
+            false to "Department Admin (${created.email}) authorized and assigned to ${created.departmentId}."
           loadSuperAdminDashboard(adminProfile)
         }
         .onFailure { error ->
           _isMutating.value = false
           _actionBanner.value =
-            true to (error.localizedMessage ?: "Failed to create Department Admin account.")
+            true to (error.localizedMessage ?: "Failed to authorize Department Admin account.")
         }
     }
   }
@@ -202,7 +213,7 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
         demoAdmins =
           demoAdmins.map { if (it.uid == targetAdminUid) it.copy(isActive = isActive) else it }
         val verb = if (isActive) "activated" else "deactivated"
@@ -239,7 +250,7 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
         demoAdmins =
           demoAdmins.map {
             if (it.uid == targetAdminUid) {
@@ -601,6 +612,99 @@ class AdminManagementViewModel(
           _isMutating.value = false
           _actionBanner.value =
             true to (error.localizedMessage ?: "Failed to save semester.")
+        }
+    }
+  }
+
+  fun reviewStudentRegistrationAsSuperAdmin(
+    studentUid: String,
+    approve: Boolean,
+    rejectionReason: String = "",
+    adminProfile: UserProfile,
+    adminRecord: AdminAccountRecord,
+  ) {
+    viewModelScope.launch {
+      val newStatus = if (approve) UserProfile.STATUS_APPROVED else UserProfile.STATUS_REJECTED
+      val cleanReason = if (approve) "" else rejectionReason.trim()
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+        demoStudents =
+          demoStudents.map { student ->
+            if (student.uid == studentUid) {
+              student.copy(registrationStatus = newStatus, rejectionReason = cleanReason)
+            } else {
+              student
+            }
+          }
+        _actionBanner.value =
+          false to "Student registration marked as $newStatus."
+        loadSuperAdminDashboard(adminProfile)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.reviewStudentAcademicRegistration(
+        studentUid = studentUid,
+        approve = approve,
+        rejectionReason = cleanReason,
+        adminRecord = adminRecord,
+      )
+        .onSuccess { updated ->
+          _isMutating.value = false
+          _actionBanner.value =
+            false to "Student ${updated.studentId} (${updated.fullName}) is now ${updated.normalizedRegistrationStatus}."
+          loadSuperAdminDashboard(adminProfile)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.localizedMessage ?: "Failed to update student registration status.")
+        }
+    }
+  }
+
+  fun reviewStudentRegistrationAsDepartmentAdmin(
+    studentUid: String,
+    approve: Boolean,
+    rejectionReason: String = "",
+    adminRecord: AdminAccountRecord,
+  ) {
+    viewModelScope.launch {
+      val newStatus = if (approve) UserProfile.STATUS_APPROVED else UserProfile.STATUS_REJECTED
+      val cleanReason = if (approve) "" else rejectionReason.trim()
+      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
+        demoStudents =
+          demoStudents.map { student ->
+            if (student.uid == studentUid && student.departmentId == adminRecord.departmentId) {
+              student.copy(registrationStatus = newStatus, rejectionReason = cleanReason)
+            } else {
+              student
+            }
+          }
+        _actionBanner.value =
+          false to "Department student registration marked as $newStatus."
+        loadDepartmentAdminDashboard(adminRecord)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.reviewStudentAcademicRegistration(
+        studentUid = studentUid,
+        approve = approve,
+        rejectionReason = cleanReason,
+        adminRecord = adminRecord,
+      )
+        .onSuccess { updated ->
+          _isMutating.value = false
+          _actionBanner.value =
+            false to "Student ${updated.studentId} (${updated.fullName}) is now ${updated.normalizedRegistrationStatus}."
+          loadDepartmentAdminDashboard(adminRecord)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.localizedMessage ?: "Failed to update department student registration.")
         }
     }
   }

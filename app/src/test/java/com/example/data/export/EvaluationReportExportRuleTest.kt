@@ -49,7 +49,7 @@ class EvaluationReportExportRuleTest : FirestoreEmulatorTestBase() {
       val crsCsId = "crs_cs_exp_$suffix"
 
       // 1. Sign in as Super Admin and seed Faculty, 2 Departments, Semester, 2 Teachers, and 2 Courses
-      val superAdminUid = signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      val superAdminUid = signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
       val adminRepo = AdminManagementRepository(firestore, auth)
       val userRepo = UserProfileRepository(firestore, auth)
       val studentRepo = StudentDashboardRepository(firestore, auth)
@@ -103,21 +103,53 @@ class EvaluationReportExportRuleTest : FirestoreEmulatorTestBase() {
         ).getOrThrow()
       }
 
-      // 2. Create SE Student & CS Student and submit 6-category, 18-question evaluations via StudentDashboardRepository
+      // 2. Create email-verified SE Student & CS Student, approve via Super Admin, and submit 6-category, 18-question evaluations
+      val superAdminRecord = checkNotNull(userRepo.resolveAdminAccountRecord().getOrThrow())
+
       val seStudentEmail = "stu_se_exp_$suffix@wcu.edu.et"
-      val seStudentUid = signInTestUser(seStudentEmail)
+      val seStudentUid = signInVerifiedTestUser(seStudentEmail)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        userRepo.createStudentProfile(
+          fullName = "Abebe Kebede (SE)",
+          email = seStudentEmail,
+          studentId = "WCU/1420/16",
+          facultyId = facEngId,
+          departmentId = deptSeId,
+          yearOfStudy = 3,
+        ).getOrThrow()
+      }
+
+      val csStudentEmail = "stu_cs_exp_$suffix@wcu.edu.et"
+      val csStudentUid = signInVerifiedTestUser(csStudentEmail)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        userRepo.createStudentProfile(
+          fullName = "Hanna Alemu (CS)",
+          email = csStudentEmail,
+          studentId = "WCU/2104/16",
+          facultyId = facEngId,
+          departmentId = deptCsId,
+          yearOfStudy = 4,
+        ).getOrThrow()
+      }
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
       val seStudentProfile =
         withTimeout(DEFAULT_TIMEOUT_MS) {
-          userRepo.createStudentProfile(
-            fullName = "Abebe Kebede (SE)",
-            email = seStudentEmail,
-            studentId = "WCU/1420/16",
-            facultyId = facEngId,
-            departmentId = deptSeId,
-            yearOfStudy = 3,
+          adminRepo.reviewStudentAcademicRegistration(
+            studentUid = seStudentUid,
+            approve = true,
+            adminRecord = superAdminRecord,
           ).getOrThrow()
         }
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.reviewStudentAcademicRegistration(
+          studentUid = csStudentUid,
+          approve = true,
+          adminRecord = superAdminRecord,
+        ).getOrThrow()
+      }
 
+      signInVerifiedTestUser(seStudentEmail)
       val seQuestionRatings = (1..18).associate { "q_$it" to 5 }
       val submittedSeEval =
         withTimeout(DEFAULT_TIMEOUT_MS) {
@@ -161,19 +193,9 @@ class EvaluationReportExportRuleTest : FirestoreEmulatorTestBase() {
       assertTrue("Student export dataset request must fail with SecurityException", studentExportAttempt.isFailure)
       assertTrue(studentExportAttempt.exceptionOrNull() is SecurityException)
 
-      // Create CS student and submit CS evaluation
-      val csStudentEmail = "stu_cs_exp_$suffix@wcu.edu.et"
-      val csStudentUid = signInTestUser(csStudentEmail)
+      // Sign in as approved CS student and submit CS evaluation
+      signInVerifiedTestUser(csStudentEmail)
       withTimeout(DEFAULT_TIMEOUT_MS) {
-        userRepo.createStudentProfile(
-          fullName = "Hanna Alemu (CS)",
-          email = csStudentEmail,
-          studentId = "WCU/2104/16",
-          facultyId = facEngId,
-          departmentId = deptCsId,
-          yearOfStudy = 4,
-        ).getOrThrow()
-
         val csQuestionRatings = (1..18).associate { "q_$it" to 4 }
         studentRepo.submitTeacherEvaluation(
           studentUid = csStudentUid,
@@ -188,7 +210,7 @@ class EvaluationReportExportRuleTest : FirestoreEmulatorTestBase() {
       val deptAdminEmail = "dept_admin_exp_$suffix@wcu.edu.et"
       val deptAdminUid = signInTestUser(deptAdminEmail)
 
-      signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
       val createdDeptAdminRecord =
         withTimeout(DEFAULT_TIMEOUT_MS) {
           adminRepo.createDepartmentAdminAccount(
@@ -263,7 +285,7 @@ class EvaluationReportExportRuleTest : FirestoreEmulatorTestBase() {
       assertEquals(1, deptExportAuditLog.exportedRecordCount)
 
       // 5. Super Admin deactivates Department Admin -> Inactive Department Admin export is denied
-      signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
       withTimeout(DEFAULT_TIMEOUT_MS) {
         adminRepo.setAdministratorActiveStatus(deptAdminUid, isActive = false).getOrThrow()
       }
@@ -281,7 +303,7 @@ class EvaluationReportExportRuleTest : FirestoreEmulatorTestBase() {
       )
 
       // 6. Super Admin university-wide and filtered export + PDF & Excel (.xlsx) generation verification
-      signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
 
       // University-wide export dataset
       val uniFilter = EvaluationReportExportFilter(facultyId = facEngId)

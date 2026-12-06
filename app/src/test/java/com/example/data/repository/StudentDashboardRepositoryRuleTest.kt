@@ -21,7 +21,7 @@ class StudentDashboardRepositoryRuleTest : FirestoreEmulatorTestBase() {
   fun `1 student dashboard loads profile faculty department teachers courses and calculates pending and completed metrics from Firestore`() =
     runBlocking {
       // 1. Sign in verified bootstrapped admin to populate Firestore academic collections
-      val adminUid = signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      val adminUid = signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
       assertNotNull(adminUid)
 
       val deptId = "dep_se_${UUID.randomUUID().toString().take(6)}"
@@ -164,11 +164,12 @@ class StudentDashboardRepositoryRuleTest : FirestoreEmulatorTestBase() {
           .await()
       }
 
-      // 2. Sign in as a Student in that department and create profile
+      // 2. Sign in as an email-verified Student in that department and create profile (defaults to PENDING)
       val studentEmail = "student_3a_${UUID.randomUUID().toString().take(8)}@wcu.edu.et"
-      val studentUid = signInTestUser(studentEmail)
+      val studentUid = signInVerifiedTestUser(studentEmail)
       val userRepo = UserProfileRepository(firestore, auth)
       val dashboardRepo = StudentDashboardRepository(firestore, auth)
+      val adminRepo = AdminManagementRepository(firestore, auth)
 
       val createdProfile =
         withTimeout(DEFAULT_TIMEOUT_MS) {
@@ -180,11 +181,50 @@ class StudentDashboardRepositoryRuleTest : FirestoreEmulatorTestBase() {
               facultyId = facId,
               departmentId = deptId,
               yearOfStudy = 3,
+              academicYear = "2026/27",
+              semester = "Semester I",
             )
             .getOrThrow()
         }
 
-      // 3. Load Student Dashboard before any evaluation is submitted
+      // 2b. While PENDING, student can load basic dashboard profile but sees 0 teachers/courses and CANNOT submit evaluations
+      val pendingSummary =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          dashboardRepo.loadStudentDashboard(studentUid).getOrThrow()
+        }
+      assertTrue(pendingSummary.profile.isRegistrationPending)
+      assertEquals(0, pendingSummary.totalAvailableTeachers)
+      assertEquals(0, pendingSummary.pendingEvaluationsCount)
+
+      val blockedEvalResult =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          dashboardRepo.submitTeacherEvaluation(
+            studentUid = studentUid,
+            teacherId = teacher1Id,
+            courseId = course1Id,
+            questionRatings = (1..18).associate { "q_$it" to 5 },
+            comment = "Should be blocked while PENDING",
+          )
+        }
+      assertTrue("PENDING student must be blocked from submitting evaluations", blockedEvalResult.isFailure)
+
+      // 2c. Approve student as Super Admin, then sign back in as the verified student
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val superAdminRecord = checkNotNull(userRepo.resolveAdminAccountRecord().getOrThrow())
+      val approvedProfile =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo
+            .reviewStudentAcademicRegistration(
+              studentUid = studentUid,
+              approve = true,
+              adminRecord = superAdminRecord,
+            )
+            .getOrThrow()
+        }
+      assertTrue(approvedProfile.isRegistrationApproved)
+      signInVerifiedTestUser(studentEmail)
+
+      // 3. Load Student Dashboard after approval (before any evaluation is submitted)
       val initialSummary =
         withTimeout(DEFAULT_TIMEOUT_MS) {
           dashboardRepo.loadStudentDashboard(studentUid).getOrThrow()
@@ -253,7 +293,7 @@ class StudentDashboardRepositoryRuleTest : FirestoreEmulatorTestBase() {
       // Also verify real-time Flow emission
       val streamedSummary =
         withTimeout(FLOW_TIMEOUT_MS) {
-          dashboardRepo.observeStudentDashboard(createdProfile).first()
+          dashboardRepo.observeStudentDashboard(approvedProfile).first()
         }
       assertEquals(1, streamedSummary.completedEvaluationsCount)
       assertEquals(1, streamedSummary.pendingEvaluationsCount)

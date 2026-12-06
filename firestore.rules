@@ -37,45 +37,128 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
     }
 
-    function isBootstrappedSuperAdminEmail() {
-      return isSignedIn() &&
-        'email' in request.auth.token &&
-        'email_verified' in request.auth.token &&
-        request.auth.token.email == 'abelbimrew868@gmail.com' &&
-        request.auth.token.email_verified == true;
+    function isSuperAdminDoc(doc) {
+      return ('isActive' in doc && doc.isActive == true) &&
+        ('role' in doc && doc.role == 'super_admin');
+    }
+
+    function isDepartmentAdminDoc(doc) {
+      return ('isActive' in doc && doc.isActive == true) &&
+        ('role' in doc && doc.role == 'department_admin') &&
+        ('facultyId' in doc && doc.facultyId is string && doc.facultyId.size() >= 1) &&
+        ('departmentId' in doc && doc.departmentId is string && doc.departmentId.size() >= 1);
     }
 
     // LEVEL 1: SUPER ADMIN
-    // Verified via active /admins/{uid} record with role == 'super_admin' (or legacy 'admin')
-    // OR verified bootstrapped Super Admin email (unless explicitly deactivated in /admins/{uid}).
+    // Strictly verified via an explicit active /admins/{uid} record with role == 'super_admin'.
+    // Initial Super Admin is provisioned exclusively via server-side Firebase Admin SDK bootstrap.
     function isSuperAdmin() {
-      return isSignedIn() && (
-        (
-          isBootstrappedSuperAdminEmail() &&
-          (!hasAdminDoc() || !('isActive' in currentAdminDoc()) || currentAdminDoc().isActive == true)
-        ) ||
-        (
-          hasAdminDoc() &&
-          (!('isActive' in currentAdminDoc()) || currentAdminDoc().isActive == true) &&
-          (!('role' in currentAdminDoc()) || currentAdminDoc().role == 'super_admin' || currentAdminDoc().role == 'admin')
-        )
-      );
+      return hasAdminDoc() && isSuperAdminDoc(currentAdminDoc());
     }
 
     // LEVEL 2: DEPARTMENT ADMIN
     // Must have an active /admins/{uid} record with role == 'department_admin' and assigned facultyId & departmentId.
     function isDepartmentAdmin() {
-      return hasAdminDoc() &&
-        ('isActive' in currentAdminDoc() && currentAdminDoc().isActive == true) &&
-        ('role' in currentAdminDoc() && currentAdminDoc().role == 'department_admin') &&
-        ('facultyId' in currentAdminDoc() && currentAdminDoc().facultyId is string && currentAdminDoc().facultyId.size() >= 1) &&
-        ('departmentId' in currentAdminDoc() && currentAdminDoc().departmentId is string && currentAdminDoc().departmentId.size() >= 1);
+      return hasAdminDoc() && isDepartmentAdminDoc(currentAdminDoc());
     }
 
     function isDepartmentAdminFor(deptId) {
-      return isDepartmentAdmin() &&
+      return hasAdminDoc() &&
         deptId is string &&
+        isDepartmentAdminDoc(currentAdminDoc()) &&
         currentAdminDoc().departmentId == deptId;
+    }
+
+    function isWcuUniversityEmail(email) {
+      return email is string &&
+        email.size() >= 12 &&
+        email.size() <= 160 &&
+        email.lower().matches('^[^\\s@]+@wcu\\.edu\\.et$');
+    }
+
+    function isValidRegistrationStatus(status) {
+      return status is string && status in ['PENDING', 'APPROVED', 'REJECTED'];
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isApprovedStudentDoc(doc) {
+      return doc.role == 'student' &&
+        doc.isActive == true &&
+        ('registrationStatus' in doc && doc.registrationStatus == 'APPROVED');
+    }
+
+    function isApprovedStudent() {
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token && request.auth.token.email_verified == true) &&
+        hasUserDoc() &&
+        isApprovedStudentDoc(currentUserDoc());
+    }
+
+    function isStudentOwnerUpdate(inData, exData) {
+      return inData.role == exData.role &&
+        inData.isActive == exData.isActive &&
+        inData.email == exData.email &&
+        (
+          (
+            exData.role == 'student' &&
+            'registrationStatus' in exData &&
+            exData.registrationStatus == 'REJECTED' &&
+            inData.registrationStatus == 'PENDING' &&
+            (!('rejectionReason' in inData) || inData.rejectionReason == '') &&
+            inData.diff(exData).affectedKeys().hasOnly([
+              'fullName', 'studentId', 'facultyId', 'departmentId',
+              'yearOfStudy', 'academicYear', 'semester',
+              'registrationStatus', 'rejectionReason', 'updatedAt'
+            ])
+          ) ||
+          (
+            (!('registrationStatus' in exData) || exData.registrationStatus == 'PENDING') &&
+            (!('registrationStatus' in exData) || inData.registrationStatus == exData.registrationStatus) &&
+            (!('rejectionReason' in exData) || inData.rejectionReason == exData.rejectionReason) &&
+            inData.diff(exData).affectedKeys().hasOnly([
+              'fullName', 'studentId', 'facultyId', 'departmentId',
+              'yearOfStudy', 'academicYear', 'semester', 'updatedAt'
+            ])
+          ) ||
+          (
+            'registrationStatus' in exData &&
+            exData.registrationStatus == 'APPROVED' &&
+            inData.registrationStatus == 'APPROVED' &&
+            (!('rejectionReason' in exData) || inData.rejectionReason == exData.rejectionReason) &&
+            inData.diff(exData).affectedKeys().hasOnly([
+              'fullName', 'yearOfStudy', 'updatedAt'
+            ])
+          )
+        );
+    }
+
+    function isSuperAdminUserUpdate(inData, exData) {
+      return inData.diff(exData).affectedKeys().hasOnly([
+        'fullName', 'email', 'studentId', 'role',
+        'facultyId', 'departmentId', 'yearOfStudy',
+        'academicYear', 'semester', 'registrationStatus',
+        'rejectionReason', 'isActive', 'updatedAt'
+      ]);
+    }
+
+    function isDeptAdminStudentReview(inData, exData) {
+      return exData.role == 'student' &&
+        inData.role == exData.role &&
+        inData.departmentId == exData.departmentId &&
+        inData.facultyId == exData.facultyId &&
+        inData.isActive == exData.isActive &&
+        'registrationStatus' in inData &&
+        isValidRegistrationStatus(inData.registrationStatus) &&
+        inData.diff(exData).affectedKeys().hasOnly([
+          'registrationStatus', 'rejectionReason', 'updatedAt'
+        ]);
     }
 
     // 3. Schema Validation Blueprints
@@ -93,6 +176,10 @@ service cloud.firestore {
              data.facultyId is string && data.facultyId.size() >= 1 && data.facultyId.size() <= 80 &&
              data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 80 &&
              (!('yearOfStudy' in data) || (data.yearOfStudy is int && data.yearOfStudy >= 1 && data.yearOfStudy <= 7)) &&
+             (!('academicYear' in data) || (data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 30)) &&
+             (!('semester' in data) || (data.semester is string && data.semester.size() >= 2 && data.semester.size() <= 40)) &&
+             (!('registrationStatus' in data) || isValidRegistrationStatus(data.registrationStatus)) &&
+             (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 500)) &&
              data.isActive is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -249,55 +336,47 @@ service cloud.firestore {
                          'facultyId',
                          'departmentId',
                          'yearOfStudy',
+                         'academicYear',
+                         'semester',
+                         'registrationStatus',
+                         'rejectionReason',
                          'isActive',
                          'createdAt',
                          'updatedAt'
                        ]) &&
                        isValidUserProfile(incoming()) &&
                        incoming().isActive == true &&
-                       (incoming().role == 'student' || isSuperAdmin());
+                       (
+                         (
+                           incoming().role == 'student' &&
+                           isWcuUniversityEmail(incoming().email) &&
+                           incoming().studentId.size() >= 3 &&
+                           'academicYear' in incoming() &&
+                           'semester' in incoming() &&
+                           'registrationStatus' in incoming() &&
+                           incoming().registrationStatus == 'PENDING' &&
+                           (!('rejectionReason' in incoming()) || incoming().rejectionReason == '')
+                         ) ||
+                         isSuperAdmin()
+                       );
 
       allow update: if isSignedIn() &&
                        isValidId(userId) &&
                        isValidUserProfile(incoming()) &&
                        incoming().uid == existing().uid &&
                        incoming().createdAt == existing().createdAt && (
-                         (
-                           isOwner(userId) &&
-                           incoming().role == existing().role &&
-                           incoming().isActive == existing().isActive &&
-                           incoming().email == existing().email &&
-                           incoming().diff(existing()).affectedKeys().hasOnly([
-                             'fullName',
-                             'studentId',
-                             'facultyId',
-                             'departmentId',
-                             'yearOfStudy',
-                             'updatedAt'
-                           ])
-                         ) ||
-                         (
-                           isSuperAdmin() &&
-                           incoming().diff(existing()).affectedKeys().hasOnly([
-                             'fullName',
-                             'email',
-                             'studentId',
-                             'role',
-                             'facultyId',
-                             'departmentId',
-                             'yearOfStudy',
-                             'isActive',
-                             'updatedAt'
-                           ])
-                         )
+                         (isOwner(userId) && isStudentOwnerUpdate(incoming(), existing())) ||
+                         (isSuperAdmin() && isSuperAdminUserUpdate(incoming(), existing())) ||
+                         (isDepartmentAdminFor(existing().departmentId) && isDeptAdminStudentReview(incoming(), existing()))
                        );
 
       allow delete: if isSignedIn() && isValidId(userId) && isSuperAdmin();
     }
 
     // 5. Authorized Administrators Registry (/admins/{adminId})
-    // Managed exclusively by verified Super Admins (or Admin SDK).
-    // Department Admins can ONLY read their own active record and can NEVER create or modify any /admins record.
+    // Initial SUPER_ADMIN is bootstrapped exclusively via trusted Firebase Admin SDK.
+    // From the client, ONLY an active SUPER_ADMIN can create, activate, deactivate, or reassign DEPARTMENT_ADMIN records.
+    // Department Admins can ONLY read their own record and can NEVER create, escalate, or modify any /admins record.
     match /admins/{adminId} {
       allow get: if isSignedIn() && isValidId(adminId) && (
         isSuperAdmin() ||
@@ -305,25 +384,39 @@ service cloud.firestore {
       );
       allow list: if isSignedIn() && isSuperAdmin();
 
-      // Only an existing active Super Admin can create a Department Admin (or another admin) record.
-      // Prevents self-promotion (adminId != request.auth.uid) and validates faculty-department relationship.
+      // Only an active Super Admin can create a Department Admin record (cannot create super_admin or overwrite self).
       allow create: if isSignedIn() &&
                        isValidId(adminId) &&
                        isSuperAdmin() &&
                        adminId != request.auth.uid &&
+                       incoming().role == 'department_admin' &&
                        incoming().createdBy == request.auth.uid &&
                        isValidAdminRecord(incoming(), adminId);
 
-      // Only an existing active Super Admin can activate/deactivate or update department assignments.
+      // Only an active Super Admin can activate/deactivate or reassign an existing Department Admin record.
+      // Cannot modify self, cannot modify any super_admin record, and cannot change role/email/uid/createdAt/createdBy.
       allow update: if isSignedIn() &&
                        isValidId(adminId) &&
                        isSuperAdmin() &&
+                       adminId != request.auth.uid &&
+                       existing().role == 'department_admin' &&
+                       incoming().role == 'department_admin' &&
                        incoming().uid == existing().uid &&
+                       incoming().email == existing().email &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().createdBy == existing().createdBy &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'fullName', 'facultyId', 'departmentId', 'isActive', 'updatedAt'
+                       ]) &&
                        isValidAdminRecord(incoming(), adminId);
 
       allow delete: if false;
+    }
+
+    // 5b. Server-Side Bootstrap & System Configuration Lock (/system_config/{docId})
+    // Strictly inaccessible to all clients; managed exclusively by Firebase Admin SDK.
+    match /system_config/{docId} {
+      allow read, write: if false;
     }
 
     // 6. Administrator Activity Audit Logs (/audit_logs/{logId})
@@ -360,9 +453,9 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(semesterId) && isSuperAdmin();
     }
 
-    // Teachers: Authenticated read; Super Admin can manage all; Department Admin can manage ONLY their assigned departmentId & facultyId.
+    // Teachers: Authorized Admins and Email-Verified APPROVED Students only; Super Admin can manage all; Department Admin can manage ONLY their assigned departmentId & facultyId.
     match /teachers/{teacherId} {
-      allow get, list: if isSignedIn();
+      allow get, list: if isSignedIn() && (isSuperAdmin() || isDepartmentAdmin() || isApprovedStudent());
       allow create: if isSignedIn() &&
                        isValidId(teacherId) &&
                        isValidTeacher(incoming(), teacherId) && (
@@ -385,9 +478,9 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(teacherId) && isSuperAdmin();
     }
 
-    // Courses: Authenticated read; Super Admin can manage all; Department Admin can manage ONLY their assigned departmentId.
+    // Courses: Authorized Admins and Email-Verified APPROVED Students only; Super Admin can manage all; Department Admin can manage ONLY their assigned departmentId.
     match /courses/{courseId} {
-      allow get, list: if isSignedIn();
+      allow get, list: if isSignedIn() && (isSuperAdmin() || isDepartmentAdmin() || isApprovedStudent());
       allow create: if isSignedIn() &&
                        isValidId(courseId) &&
                        isValidCourse(incoming(), courseId) && (
@@ -424,10 +517,8 @@ service cloud.firestore {
                        isValidId(evaluationId) &&
                        evaluationId == (request.auth.uid + '_' + incoming().teacherId + '_' + incoming().courseId + '_' + incoming().semesterId) &&
                        isValidEvaluation(incoming(), evaluationId) &&
-                       exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-                       get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'student' &&
-                       get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true &&
-                       get(/databases/$(database)/documents/users/$(request.auth.uid)).data.departmentId == incoming().departmentId &&
+                       isApprovedStudent() &&
+                       currentUserDoc().departmentId == incoming().departmentId &&
                        exists(/databases/$(database)/documents/courses/$(incoming().courseId)) &&
                        get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.isActive == true &&
                        get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.departmentId == incoming().departmentId &&

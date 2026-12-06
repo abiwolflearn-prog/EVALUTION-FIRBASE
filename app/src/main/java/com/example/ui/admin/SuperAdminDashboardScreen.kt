@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -20,7 +21,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.MenuBook
@@ -93,6 +96,7 @@ import com.example.data.model.AdminAccountRecord
 import com.example.data.model.SuperAdminDashboardSummary
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuAcademicCatalogFallback
+import com.example.data.model.WcuDemoDataProvider
 import com.example.ui.theme.WcuGold500
 import com.example.ui.theme.WcuNavy900
 import com.example.ui.theme.WcuWhite
@@ -500,6 +504,65 @@ fun SuperAdminDashboardScreen(
 
               SuperAdminSection.STUDENTS -> {
                 item {
+                  var rejectingStudent by remember { mutableStateOf<UserProfile?>(null) }
+                  var rejectionReasonInput by rememberSaveable { mutableStateOf("") }
+
+                  rejectingStudent?.let { target ->
+                    AlertDialog(
+                      onDismissRequest = {
+                        rejectingStudent = null
+                        rejectionReasonInput = ""
+                      },
+                      title = { Text("Reject Student Registration") },
+                      text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Text(
+                            text = "Reject academic information for ${target.fullName} (${target.studentId})? The student will be able to correct and resubmit.",
+                            style = MaterialTheme.typography.bodySmall,
+                          )
+                          OutlinedTextField(
+                            value = rejectionReasonInput,
+                            onValueChange = { rejectionReasonInput = it },
+                            label = { Text("Reason for rejection (optional)") },
+                            placeholder = { Text("e.g., Incorrect Department or Student ID") },
+                            modifier = Modifier
+                              .fillMaxWidth()
+                              .testTag("super_admin_reject_reason_input"),
+                          )
+                        }
+                      },
+                      confirmButton = {
+                        Button(
+                          onClick = {
+                            viewModel.reviewStudentRegistrationAsSuperAdmin(
+                              studentUid = target.uid,
+                              approve = false,
+                              rejectionReason = rejectionReasonInput,
+                              adminProfile = profile,
+                              adminRecord = adminRecord,
+                            )
+                            rejectingStudent = null
+                            rejectionReasonInput = ""
+                          },
+                          enabled = !isMutating,
+                          modifier = Modifier.testTag("super_admin_confirm_reject_button"),
+                        ) {
+                          Text("Confirm Reject")
+                        }
+                      },
+                      dismissButton = {
+                        TextButton(
+                          onClick = {
+                            rejectingStudent = null
+                            rejectionReasonInput = ""
+                          },
+                        ) {
+                          Text("Cancel")
+                        }
+                      },
+                    )
+                  }
+
                   Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(16.dp),
@@ -520,17 +583,100 @@ fun SuperAdminDashboardScreen(
                         )
                       } else {
                         summary.students.forEach { student ->
+                          val status = student.normalizedRegistrationStatus
                           Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
                           ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                              Text(student.fullName, fontWeight = FontWeight.Bold)
+                            Column(
+                              modifier = Modifier.padding(12.dp),
+                              verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                              Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                              ) {
+                                Text(
+                                  text = student.fullName,
+                                  fontWeight = FontWeight.Bold,
+                                  modifier = Modifier.weight(1f),
+                                )
+                                Surface(
+                                  color = when (status) {
+                                    UserProfile.STATUS_APPROVED -> MaterialTheme.colorScheme.primaryContainer
+                                    UserProfile.STATUS_REJECTED -> MaterialTheme.colorScheme.errorContainer
+                                    else -> WcuGold500.copy(alpha = 0.22f)
+                                  },
+                                  shape = RoundedCornerShape(999.dp),
+                                ) {
+                                  Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = when (status) {
+                                      UserProfile.STATUS_APPROVED -> MaterialTheme.colorScheme.onPrimaryContainer
+                                      UserProfile.STATUS_REJECTED -> MaterialTheme.colorScheme.onErrorContainer
+                                      else -> MaterialTheme.colorScheme.onSurface
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                  )
+                                }
+                              }
                               Text(
                                 "${student.studentId} • ${student.email} • Dept: ${student.departmentId}",
                                 style = MaterialTheme.typography.bodySmall,
                               )
+                              Text(
+                                "Year ${student.yearOfStudy} • ${student.academicYear.ifBlank { "2026/27" }} • ${student.semester.ifBlank { "Semester I" }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                              )
+                              if (student.isRegistrationRejected && student.rejectionReason.isNotBlank()) {
+                                Text(
+                                  text = "Rejection reason: ${student.rejectionReason}",
+                                  style = MaterialTheme.typography.labelSmall,
+                                  color = MaterialTheme.colorScheme.error,
+                                )
+                              }
+                              Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                              ) {
+                                if (!student.isRegistrationApproved) {
+                                  Button(
+                                    onClick = {
+                                      viewModel.reviewStudentRegistrationAsSuperAdmin(
+                                        studentUid = student.uid,
+                                        approve = true,
+                                        adminProfile = profile,
+                                        adminRecord = adminRecord,
+                                      )
+                                    },
+                                    enabled = !isMutating,
+                                    modifier = Modifier
+                                      .weight(1f)
+                                      .testTag("super_admin_approve_student_${student.uid}"),
+                                  ) {
+                                    Text("Approve")
+                                  }
+                                }
+                                if (!student.isRegistrationRejected) {
+                                  OutlinedButton(
+                                    onClick = {
+                                      rejectionReasonInput = ""
+                                      rejectingStudent = student
+                                    },
+                                    enabled = !isMutating,
+                                    modifier = Modifier
+                                      .weight(1f)
+                                      .testTag("super_admin_reject_student_${student.uid}"),
+                                  ) {
+                                    Text("Reject")
+                                  }
+                                }
+                              }
                             }
                           }
                         }
@@ -1282,6 +1428,10 @@ private fun SuperAdminManageAdminsSection(
   var searchQuery by rememberSaveable { mutableStateOf("") }
   var statusFilter by rememberSaveable { mutableStateOf("ALL") }
 
+  val isDemoSession = WcuDemoDataProvider.isDemoUid(summary.adminProfile.uid)
+  val facultiesById = remember(summary.faculties) { summary.faculties.associateBy { it.id } }
+  val departmentsById = remember(summary.departments) { summary.departments.associateBy { it.id } }
+
   Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
     Card(
       modifier = Modifier
@@ -1303,13 +1453,13 @@ private fun SuperAdminManageAdminsSection(
             tint = MaterialTheme.colorScheme.primary,
           )
           Text(
-            text = "Create & Assign Department Admin",
+            text = "Authorize & Assign Department Admin",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.Bold,
           )
         }
         Text(
-          text = "Provisions a Department Admin record at /admins/{uid} scoped to a single Faculty and Department without replacing your Super Admin session.",
+          text = "Authorizes an existing Google-authenticated Firebase user at /admins/{uid} as a DEPARTMENT_ADMIN scoped to a single Faculty and Department without replacing your Super Admin session.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1327,7 +1477,7 @@ private fun SuperAdminManageAdminsSection(
         OutlinedTextField(
           value = emailInput,
           onValueChange = { emailInput = it },
-          label = { Text("Institutional Email Address") },
+          label = { Text("Google Account Email Address") },
           singleLine = true,
           modifier = Modifier
             .fillMaxWidth()
@@ -1337,7 +1487,21 @@ private fun SuperAdminManageAdminsSection(
         OutlinedTextField(
           value = adminUidInput,
           onValueChange = { adminUidInput = it },
-          label = { Text("Firebase Auth UID (or leave blank to generate ID)") },
+          label = {
+            Text(
+              if (isDemoSession) "Firebase Auth UID (optional in Debug Demo)"
+              else "Firebase Auth UID (Required)"
+            )
+          },
+          supportingText = {
+            Text(
+              if (isDemoSession) {
+                "Debug demo mode only: leave blank to generate a demo UID."
+              } else {
+                "Copy the user's real Firebase Auth UID from Firebase Console → Authentication (or the Access Denied banner after their first Google Sign-In attempt)."
+              }
+            )
+          },
           singleLine = true,
           modifier = Modifier
             .fillMaxWidth()
@@ -1420,6 +1584,14 @@ private fun SuperAdminManageAdminsSection(
           }
         }
 
+        val canSubmitAdmin =
+          !isMutating &&
+            fullNameInput.trim().length >= 2 &&
+            emailInput.contains("@") &&
+            selectedFacultyId.isNotBlank() &&
+            selectedDepartmentId.isNotBlank() &&
+            (isDemoSession || adminUidInput.trim().length >= 6)
+
         Button(
           onClick = {
             onCreateDepartmentAdmin(
@@ -1433,13 +1605,13 @@ private fun SuperAdminManageAdminsSection(
             fullNameInput = ""
             emailInput = ""
           },
-          enabled = !isMutating && fullNameInput.isNotBlank() && emailInput.contains("@"),
+          enabled = canSubmitAdmin,
           modifier = Modifier
             .fillMaxWidth()
             .height(48.dp)
             .testTag("submit_create_department_admin_button"),
         ) {
-          Text(if (isMutating) "Provisioning..." else "Create Department Admin")
+          Text(if (isMutating) "Authorizing..." else "Authorize Department Admin")
         }
       }
     }
@@ -1547,29 +1719,54 @@ private fun SuperAdminManageAdminsSection(
                   text = "${adminItem.email} • Role: ${adminItem.role.uppercase()}",
                   style = MaterialTheme.typography.bodySmall,
                 )
+                Text(
+                  text = "UID: ${adminItem.uid}",
+                  style = MaterialTheme.typography.labelSmall,
+                  fontFamily = FontFamily.Monospace,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 if (!adminItem.departmentId.isNullOrBlank()) {
+                  val facLabel =
+                    WcuAcademicCatalogFallback.resolveFacultyName(
+                      facultiesById[adminItem.facultyId],
+                      adminItem.facultyId.orEmpty(),
+                    )
+                  val deptLabel =
+                    WcuAcademicCatalogFallback.resolveDepartmentName(
+                      departmentsById[adminItem.departmentId],
+                      adminItem.departmentId,
+                    )
                   Text(
-                    text = "Assigned Faculty: ${adminItem.facultyId} • Department: ${adminItem.departmentId}",
+                    text = "Assigned: $deptLabel (${adminItem.departmentId}) • $facLabel",
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold,
                   )
                 }
 
-                if (adminItem.role == UserProfile.ROLE_DEPARTMENT_ADMIN) {
+                if (adminItem.role == UserProfile.ROLE_DEPARTMENT_ADMIN && adminItem.uid != summary.adminProfile.uid) {
                   Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                       onClick = { onToggleAdminStatus(adminItem) },
+                      enabled = !isMutating,
                       modifier = Modifier.testTag("toggle_admin_status_${adminItem.uid}"),
                     ) {
                       Text(if (adminItem.isActive) "Deactivate" else "Activate")
                     }
                     OutlinedButton(
                       onClick = { onReassignAdmin(adminItem) },
+                      enabled = !isMutating,
                       modifier = Modifier.testTag("reassign_admin_dept_${adminItem.uid}"),
                     ) {
                       Text("Change Department")
                     }
                   }
+                } else if (adminItem.role == UserProfile.ROLE_SUPER_ADMIN) {
+                  Text(
+                    text = "SUPER_ADMIN • Managed via server-side Firebase Admin SDK",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                  )
                 }
               }
             }
@@ -1597,14 +1794,27 @@ private fun ReassignDepartmentAdminDialog(
     onDismissRequest = onDismiss,
     title = { Text("Reassign Department Admin") },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Column(
+        modifier = Modifier
+          .heightIn(max = 300.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
         Text("Select the new department for ${targetAdmin.fullName} (${targetAdmin.email}):")
-        departments.forEach { dept ->
-          FilterChip(
-            selected = selectedDeptId == dept.id,
-            onClick = { selectedDeptId = dept.id },
-            label = { Text("${dept.name} (${dept.id})") },
+        if (departments.isEmpty()) {
+          Text(
+            text = "No departments found in Firestore. Create a department first.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
           )
+        } else {
+          departments.forEach { dept ->
+            FilterChip(
+              selected = selectedDeptId == dept.id,
+              onClick = { selectedDeptId = dept.id },
+              label = { Text("${dept.name} (${dept.id})") },
+            )
+          }
         }
       }
     },

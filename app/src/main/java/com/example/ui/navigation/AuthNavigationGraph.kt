@@ -69,7 +69,9 @@ fun AuthNavigationGraph(
   feedbackBanner: Pair<Boolean, String>?,
   onClearBanner: () -> Unit,
   onGoogleSignIn: (String) -> Unit,
-  onCompleteRegistration: (String, String, String, String, String, Int) -> Unit,
+  onStudentEmailLogin: (String, String) -> Unit = { _, _ -> },
+  onStudentEmailRegister: (String, String, String, String, String, String, String, Int, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+  onCompleteRegistration: (String, String, String, String, String, Int, String, String) -> Unit,
   onSendPasswordReset: (String) -> Unit,
   onDemoStudentLogin: () -> Unit = {},
   onDemoAdminLogin: () -> Unit = {},
@@ -142,8 +144,8 @@ fun AuthNavigationGraph(
               text =
                 when (currentRoute) {
                   WcuRoutes.ROUTE_WELCOME -> "Role Selection • Student, Dept Admin & Super Admin"
-                  WcuRoutes.ROUTE_LOGIN -> "Google Sign-In & Role Verification"
-                  WcuRoutes.ROUTE_STUDENT_REGISTRATION -> "Creates Verified /users/{uid} Profile"
+                  WcuRoutes.ROUTE_LOGIN -> "Student Email/Password • Admin Google Sign-In"
+                  WcuRoutes.ROUTE_STUDENT_REGISTRATION -> "@wcu.edu.et Email Registration"
                   WcuRoutes.ROUTE_FORGOT_PASSWORD -> "Firebase Password Recovery"
                   else -> "Zero-Trust Firestore Security Rules"
                 },
@@ -232,7 +234,7 @@ fun AuthNavigationGraph(
             isBusy = isBusy,
             feedbackBanner = feedbackBanner,
             onClearBanner = onClearBanner,
-            onGoogleSignInFirst = { onGoogleSignIn(UserProfile.ROLE_STUDENT) },
+            onStudentEmailRegister = onStudentEmailRegister,
             onSubmitProfile = onCompleteRegistration,
             onBackToLogin = {
               loginRole = UserProfile.ROLE_STUDENT
@@ -250,6 +252,7 @@ fun AuthNavigationGraph(
             onClearBanner = onClearBanner,
             onRoleChange = { loginRole = it },
             onGoogleSignIn = { onGoogleSignIn(loginRole) },
+            onStudentEmailLogin = onStudentEmailLogin,
             onForgotPassword = {
               navController.navigate(WcuRoutes.ROUTE_FORGOT_PASSWORD)
             },

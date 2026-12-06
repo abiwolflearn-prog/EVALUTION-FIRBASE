@@ -87,6 +87,7 @@ abstract class FirestoreEmulatorTestBase {
       val filesArr = org.json.JSONArray().put(fileObj)
       val body =
         org.json.JSONObject()
+          .put("database", "projects/$PROJECT_ID/databases/$databaseId")
           .put("rules", org.json.JSONObject().put("files", filesArr))
           .toString()
 
@@ -126,7 +127,7 @@ abstract class FirestoreEmulatorTestBase {
       }
     }
 
-  protected suspend fun signInVerifiedAdminTestUser(
+  protected suspend fun signInVerifiedTestUser(
     email: String,
     password: String = DEFAULT_PASSWORD,
   ): String =
@@ -149,10 +150,72 @@ abstract class FirestoreEmulatorTestBase {
       conn.disconnect()
 
       withTimeout(AUTH_TIMEOUT_MS) {
+        auth.currentUser?.reload()?.await()
         auth.currentUser?.getIdToken(true)?.await()
       }
       uid
     }
+
+  protected suspend fun seedSuperAdminInEmulator(
+    uid: String,
+    email: String,
+    fullName: String = "WCU Super Admin",
+  ) =
+    withContext(Dispatchers.IO) {
+      val nowIso = java.time.Instant.now().minusSeconds(1).toString()
+      val fields =
+        org.json.JSONObject()
+          .put("uid", org.json.JSONObject().put("stringValue", uid))
+          .put("fullName", org.json.JSONObject().put("stringValue", fullName))
+          .put("email", org.json.JSONObject().put("stringValue", email))
+          .put("role", org.json.JSONObject().put("stringValue", "super_admin"))
+          .put("facultyId", org.json.JSONObject().put("nullValue", org.json.JSONObject.NULL))
+          .put("departmentId", org.json.JSONObject().put("nullValue", org.json.JSONObject.NULL))
+          .put("isActive", org.json.JSONObject().put("booleanValue", true))
+          .put("createdBy", org.json.JSONObject().put("stringValue", "system_bootstrap"))
+          .put("createdAt", org.json.JSONObject().put("timestampValue", nowIso))
+          .put("updatedAt", org.json.JSONObject().put("timestampValue", nowIso))
+
+      val updateDoc =
+        org.json.JSONObject()
+          .put("name", "projects/$PROJECT_ID/databases/$databaseId/documents/admins/$uid")
+          .put("fields", fields)
+      val writeEntry = org.json.JSONObject().put("update", updateDoc)
+      val body =
+        org.json.JSONObject()
+          .put("writes", org.json.JSONArray().put(writeEntry))
+          .toString()
+
+      val url =
+        URL(
+          "http://$EMULATOR_HOST:$FIRESTORE_PORT/v1/projects/$PROJECT_ID/databases/$databaseId/documents:commit"
+        )
+      val conn =
+        (url.openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          doOutput = true
+          setRequestProperty("Content-Type", "application/json")
+          setRequestProperty("Authorization", "Bearer owner")
+        }
+      conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        val errorBody = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+        conn.disconnect()
+        error("Failed to seed Super Admin in Firestore Emulator (HTTP $code): $errorBody")
+      }
+      conn.disconnect()
+    }
+
+  protected suspend fun signInVerifiedAdminTestUser(
+    email: String = TEST_SUPER_ADMIN_EMAIL,
+    password: String = DEFAULT_PASSWORD,
+    fullName: String = "WCU Super Admin",
+  ): String {
+    val uid = signInVerifiedTestUser(email, password)
+    seedSuperAdminInEmulator(uid = uid, email = email, fullName = fullName)
+    return uid
+  }
 
   protected fun Throwable.unwrapFirestoreException(): FirebaseFirestoreException? {
     var current: Throwable? = this
@@ -169,6 +232,7 @@ abstract class FirestoreEmulatorTestBase {
     const val AUTH_PORT = 9099
     const val PROJECT_ID = "demo-no-project"
     const val DEFAULT_PASSWORD = "Password123!"
+    const val TEST_SUPER_ADMIN_EMAIL = "super.admin@wcu.edu.et"
     const val AUTH_TIMEOUT_MS = 5000L
   }
 }

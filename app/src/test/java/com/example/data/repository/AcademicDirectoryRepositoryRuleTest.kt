@@ -22,7 +22,7 @@ class AcademicDirectoryRepositoryRuleTest : FirestoreEmulatorTestBase() {
   fun `1 directory loads real faculties departments active teachers courses and filters and searches accurately`() =
     runBlocking {
       // Seed academic data as verified Administrator
-      signInVerifiedAdminTestUser(UserProfileRepository.BOOTSTRAPPED_ADMIN_EMAIL)
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
 
       val suffix = UUID.randomUUID().toString().take(6)
       val facEngId = "fac_eng_$suffix"
@@ -211,25 +211,42 @@ class AcademicDirectoryRepositoryRuleTest : FirestoreEmulatorTestBase() {
           .await()
       }
 
-      // Sign in as Student in Software Engineering (deptSeId)
+      // Sign in as email-verified Student in Software Engineering (deptSeId)
       val studentEmail = "student_dir_${suffix}@wcu.edu.et"
-      val studentUid = signInTestUser(studentEmail)
+      val studentUid = signInVerifiedTestUser(studentEmail)
       val userRepo = UserProfileRepository(firestore, auth)
       val dirRepo = AcademicDirectoryRepository(firestore, auth)
+      val adminRepo = AdminManagementRepository(firestore, auth)
 
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        userRepo
+          .createStudentProfile(
+            fullName = "Yohannes Desta",
+            email = studentEmail,
+            studentId = "WCU/7712/16",
+            facultyId = facEngId,
+            departmentId = deptSeId,
+            yearOfStudy = 4,
+            academicYear = "2026/27",
+            semester = "Semester I",
+          )
+          .getOrThrow()
+      }
+
+      // Approve student via Super Admin so they gain access to department teachers/courses
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val superAdminRecord = checkNotNull(userRepo.resolveAdminAccountRecord().getOrThrow())
       val studentProfile =
         withTimeout(DEFAULT_TIMEOUT_MS) {
-          userRepo
-            .createStudentProfile(
-              fullName = "Yohannes Desta",
-              email = studentEmail,
-              studentId = "WCU/7712/16",
-              facultyId = facEngId,
-              departmentId = deptSeId,
-              yearOfStudy = 4,
+          adminRepo
+            .reviewStudentAcademicRegistration(
+              studentUid = studentUid,
+              approve = true,
+              adminRecord = superAdminRecord,
             )
             .getOrThrow()
         }
+      signInVerifiedTestUser(studentEmail)
 
       // 1. Verify loading departments associated with selected faculty
       val engDepts =

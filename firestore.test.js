@@ -27,6 +27,10 @@ function validStudentPayload(uid, overrides = {}) {
     facultyId: 'fac_eng_tech',
     departmentId: 'dep_se',
     yearOfStudy: 3,
+    academicYear: '2026/27',
+    semester: 'Semester I',
+    registrationStatus: 'PENDING',
+    rejectionReason: '',
     isActive: true,
     createdAt: new Date(Date.now() - 1000),
     updatedAt: new Date(Date.now() - 1000),
@@ -226,8 +230,13 @@ test('10. Authorized Admin (in /admins/{uid}) can read and manage student profil
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().collection('admins').doc(ADMIN_UID).set({
       uid: ADMIN_UID,
+      fullName: 'WCU Super Admin',
       email: 'admin.qa@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
       createdAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
     });
     await ctx
       .firestore()
@@ -247,17 +256,31 @@ test('10. Authorized Admin (in /admins/{uid}) can read and manage student profil
   );
 });
 
-test('11. Phase 3A: Academic collections allow authenticated read but restrict writes to Admin', async () => {
+test('11. Phase 3A: Academic collections allow approved verified student read but restrict writes to Admin', async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
-    await ctx.firestore().collection('admins').doc(ADMIN_UID).set({
+    const db = ctx.firestore();
+    await db.collection('admins').doc(ADMIN_UID).set({
       uid: ADMIN_UID,
+      fullName: 'WCU Super Admin',
       email: 'admin.qa@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
       createdAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
     });
+    await db.collection('users').doc(STUDENT_ALICE_UID).set(
+      validStudentPayload(STUDENT_ALICE_UID, { registrationStatus: 'APPROVED' })
+    );
   });
 
   const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
-  const aliceDb = testEnv.authenticatedContext(STUDENT_ALICE_UID).firestore();
+  const aliceDb = testEnv
+    .authenticatedContext(STUDENT_ALICE_UID, {
+      email: 'abebe.kebede@wcu.edu.et',
+      email_verified: true,
+    })
+    .firestore();
 
   const teacherDoc = {
     id: 'tch_01',
@@ -278,9 +301,15 @@ test('11. Phase 3A: Academic collections allow authenticated read but restrict w
 test('12. Phase 3A: Evaluation submission enforces department eligibility, composite ID duplicate prevention, and immutability', async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
-    await db.collection('users').doc(STUDENT_ALICE_UID).set(validStudentPayload(STUDENT_ALICE_UID));
+    await db.collection('users').doc(STUDENT_ALICE_UID).set(
+      validStudentPayload(STUDENT_ALICE_UID, { registrationStatus: 'APPROVED' })
+    );
     await db.collection('users').doc(STUDENT_BOB_UID).set(
-      validStudentPayload(STUDENT_BOB_UID, { departmentId: 'dep_nurs' })
+      validStudentPayload(STUDENT_BOB_UID, {
+        email: 'bob@wcu.edu.et',
+        departmentId: 'dep_nurs',
+        registrationStatus: 'APPROVED',
+      })
     );
     await db.collection('courses').doc('crs_se301').set({
       id: 'crs_se301',
@@ -294,8 +323,18 @@ test('12. Phase 3A: Evaluation submission enforces department eligibility, compo
     });
   });
 
-  const aliceDb = testEnv.authenticatedContext(STUDENT_ALICE_UID).firestore();
-  const bobDb = testEnv.authenticatedContext(STUDENT_BOB_UID).firestore();
+  const aliceDb = testEnv
+    .authenticatedContext(STUDENT_ALICE_UID, {
+      email: 'abebe.kebede@wcu.edu.et',
+      email_verified: true,
+    })
+    .firestore();
+  const bobDb = testEnv
+    .authenticatedContext(STUDENT_BOB_UID, {
+      email: 'bob@wcu.edu.et',
+      email_verified: true,
+    })
+    .firestore();
 
   const evalId = `${STUDENT_ALICE_UID}_tch_01_crs_se301_sem_2026_1`;
 
@@ -673,5 +712,497 @@ test('17. Phase 5: Export audit logs enforce role, department scope, and valid e
   );
   await assertFails(aliceDb.collection('audit_logs').doc('exp_log_dept_1').get());
 });
+
+test('18. Student registration rejects non-@wcu.edu.et emails', async () => {
+  const aliceDb = testEnv.authenticatedContext(STUDENT_ALICE_UID).firestore();
+  await assertFails(
+    aliceDb
+      .collection('users')
+      .doc(STUDENT_ALICE_UID)
+      .set(validStudentPayload(STUDENT_ALICE_UID, { email: 'student@gmail.com' }))
+  );
+});
+
+test('19. Student cannot self-approve on create or update', async () => {
+  const aliceDb = testEnv.authenticatedContext(STUDENT_ALICE_UID).firestore();
+
+  // Cannot create profile directly as APPROVED
+  await assertFails(
+    aliceDb
+      .collection('users')
+      .doc(STUDENT_ALICE_UID)
+      .set(validStudentPayload(STUDENT_ALICE_UID, { registrationStatus: 'APPROVED' }))
+  );
+
+  // Create valid PENDING profile
+  await assertSucceeds(
+    aliceDb
+      .collection('users')
+      .doc(STUDENT_ALICE_UID)
+      .set(validStudentPayload(STUDENT_ALICE_UID, { registrationStatus: 'PENDING' }))
+  );
+
+  // Cannot update registrationStatus to APPROVED
+  await assertFails(
+    aliceDb.collection('users').doc(STUDENT_ALICE_UID).update({
+      registrationStatus: 'APPROVED',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+});
+
+test('20. PENDING, REJECTED, and unverified students cannot read teachers/courses or submit evaluations', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('users').doc(STUDENT_ALICE_UID).set(
+      validStudentPayload(STUDENT_ALICE_UID, { registrationStatus: 'PENDING' })
+    );
+    await db.collection('users').doc(STUDENT_BOB_UID).set(
+      validStudentPayload(STUDENT_BOB_UID, {
+        email: 'bob@wcu.edu.et',
+        registrationStatus: 'APPROVED',
+      })
+    );
+    await db.collection('teachers').doc('tch_01').set({
+      id: 'tch_01',
+      fullName: 'Dr. Tesfaye Worku',
+      email: 'tesfaye.worku@wcu.edu.et',
+      profileImage: '',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      specialization: 'SE',
+      isActive: true,
+    });
+    await db.collection('courses').doc('crs_se301').set({
+      id: 'crs_se301',
+      courseCode: 'SEng3011',
+      courseName: 'Software Architecture',
+      teacherId: 'tch_01',
+      departmentId: 'dep_se',
+      semesterId: 'sem_2026_1',
+      academicYear: '2026/27',
+      isActive: true,
+    });
+  });
+
+  // Verified email but PENDING student -> blocked
+  const alicePendingDb = testEnv
+    .authenticatedContext(STUDENT_ALICE_UID, {
+      email: 'abebe.kebede@wcu.edu.et',
+      email_verified: true,
+    })
+    .firestore();
+  await assertFails(alicePendingDb.collection('teachers').doc('tch_01').get());
+  await assertFails(alicePendingDb.collection('courses').doc('crs_se301').get());
+  const pendingEvalId = `${STUDENT_ALICE_UID}_tch_01_crs_se301_sem_2026_1`;
+  await assertFails(
+    alicePendingDb
+      .collection('evaluations')
+      .doc(pendingEvalId)
+      .set(validEvaluationPayload(pendingEvalId, STUDENT_ALICE_UID))
+  );
+
+  // APPROVED student but UNVERIFIED email -> blocked
+  const bobUnverifiedDb = testEnv
+    .authenticatedContext(STUDENT_BOB_UID, {
+      email: 'bob@wcu.edu.et',
+      email_verified: false,
+    })
+    .firestore();
+  await assertFails(bobUnverifiedDb.collection('teachers').doc('tch_01').get());
+  await assertFails(bobUnverifiedDb.collection('courses').doc('crs_se301').get());
+  const bobEvalId = `${STUDENT_BOB_UID}_tch_01_crs_se301_sem_2026_1`;
+  await assertFails(
+    bobUnverifiedDb
+      .collection('evaluations')
+      .doc(bobEvalId)
+      .set(validEvaluationPayload(bobEvalId, STUDENT_BOB_UID))
+  );
+});
+
+test('21. Super Admin and matching Department Admin can approve/reject students; cross-department admin is blocked', async () => {
+  const DEPT_ADMIN_SE_UID = 'dept_admin_se_001';
+  const DEPT_ADMIN_CS_UID = 'dept_admin_cs_001';
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      email: 'super.admin@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdAt: new Date(Date.now() - 1000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_SE_UID).set({
+      uid: DEPT_ADMIN_SE_UID,
+      email: 'se.admin@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 1000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_CS_UID).set({
+      uid: DEPT_ADMIN_CS_UID,
+      email: 'cs.admin@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_cs',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 1000),
+    });
+    await db.collection('users').doc(STUDENT_ALICE_UID).set(
+      validStudentPayload(STUDENT_ALICE_UID, { departmentId: 'dep_se', registrationStatus: 'PENDING' })
+    );
+  });
+
+  const superAdminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const seAdminDb = testEnv.authenticatedContext(DEPT_ADMIN_SE_UID).firestore();
+  const csAdminDb = testEnv.authenticatedContext(DEPT_ADMIN_CS_UID).firestore();
+
+  // Cross-department admin cannot approve/reject dep_se student
+  await assertFails(
+    csAdminDb.collection('users').doc(STUDENT_ALICE_UID).update({
+      registrationStatus: 'APPROVED',
+      rejectionReason: '',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Matching department admin can reject with reason
+  await assertSucceeds(
+    seAdminDb.collection('users').doc(STUDENT_ALICE_UID).update({
+      registrationStatus: 'REJECTED',
+      rejectionReason: 'Verify Student ID format',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Super Admin can approve student
+  await assertSucceeds(
+    superAdminDb.collection('users').doc(STUDENT_ALICE_UID).update({
+      registrationStatus: 'APPROVED',
+      rejectionReason: '',
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+});
+
+test('22. REJECTED student can correct academic info and resubmit to PENDING, but cannot self-approve', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx
+      .firestore()
+      .collection('users')
+      .doc(STUDENT_ALICE_UID)
+      .set(
+        validStudentPayload(STUDENT_ALICE_UID, {
+          registrationStatus: 'REJECTED',
+          rejectionReason: 'Wrong semester selected',
+        })
+      );
+  });
+
+  const aliceDb = testEnv.authenticatedContext(STUDENT_ALICE_UID).firestore();
+
+  // Cannot self-approve from REJECTED
+  await assertFails(
+    aliceDb.collection('users').doc(STUDENT_ALICE_UID).update({
+      registrationStatus: 'APPROVED',
+      rejectionReason: '',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Can correct academic fields and resubmit to PENDING with empty rejectionReason
+  await assertSucceeds(
+    aliceDb.collection('users').doc(STUDENT_ALICE_UID).update({
+      studentId: 'WCU/1420/17',
+      academicYear: '2026/27',
+      semester: 'Semester II',
+      registrationStatus: 'PENDING',
+      rejectionReason: '',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+});
+
+test('23. Removed hardcoded email bypass: email without explicit active /admins/{uid} record has zero admin access', async () => {
+  const FORMER_BYPASS_UID = 'former_bypass_uid_001';
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx
+      .firestore()
+      .collection('users')
+      .doc(STUDENT_ALICE_UID)
+      .set(validStudentPayload(STUDENT_ALICE_UID));
+  });
+
+  const unbootstrappedDb = testEnv
+    .authenticatedContext(FORMER_BYPASS_UID, {
+      email: 'abelbimrew868@gmail.com',
+      email_verified: true,
+    })
+    .firestore();
+
+  await assertFails(unbootstrappedDb.collection('users').doc(STUDENT_ALICE_UID).get());
+  await assertFails(
+    unbootstrappedDb.collection('faculties').doc('fac_unauth').set({
+      id: 'fac_unauth',
+      name: 'Unauthorized Faculty',
+      description: 'Should fail',
+      isActive: true,
+    })
+  );
+  await assertFails(
+    unbootstrappedDb.collection('admins').doc('dept_admin_unauth').set({
+      uid: 'dept_admin_unauth',
+      fullName: 'Unauthorized Admin',
+      email: 'unauth@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      isActive: true,
+      createdBy: FORMER_BYPASS_UID,
+      createdAt: new Date(Date.now() - 500),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test('24. Malformed /admins/{uid} doc missing explicit role or isActive is denied all admin privileges', async () => {
+  const MALFORMED_ADMIN_UID = 'malformed_admin_001';
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(MALFORMED_ADMIN_UID).set({
+      uid: MALFORMED_ADMIN_UID,
+      email: 'legacy@wcu.edu.et',
+      createdAt: new Date(Date.now() - 1000),
+    });
+    await db
+      .collection('users')
+      .doc(STUDENT_ALICE_UID)
+      .set(validStudentPayload(STUDENT_ALICE_UID));
+  });
+
+  const malformedDb = testEnv.authenticatedContext(MALFORMED_ADMIN_UID).firestore();
+  await assertFails(malformedDb.collection('users').doc(STUDENT_ALICE_UID).get());
+  await assertFails(
+    malformedDb.collection('faculties').doc('fac_legacy').set({
+      id: 'fac_legacy',
+      name: 'Legacy Write',
+      description: 'Must fail',
+      isActive: true,
+    })
+  );
+});
+
+test('25. Super Admin can update/deactivate/reassign department_admin, but cannot create or modify super_admin or self', async () => {
+  const SECOND_SUPER_UID = 'super_admin_002';
+  const DEPT_ADMIN_UID = 'dept_admin_target_001';
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      fullName: 'Primary Super Admin',
+      email: 'super1@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(SECOND_SUPER_UID).set({
+      uid: SECOND_SUPER_UID,
+      fullName: 'Secondary Super Admin',
+      email: 'super2@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('faculties').doc('fac_eng_tech').set({
+      id: 'fac_eng_tech',
+      name: 'College of Engineering',
+      description: 'Engineering',
+      isActive: true,
+    });
+    await db.collection('departments').doc('dep_se').set({
+      id: 'dep_se',
+      name: 'Software Engineering',
+      facultyId: 'fac_eng_tech',
+      description: 'SE',
+      isActive: true,
+    });
+    await db.collection('departments').doc('dep_cs').set({
+      id: 'dep_cs',
+      name: 'Computer Science',
+      facultyId: 'fac_eng_tech',
+      description: 'CS',
+      isActive: true,
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_UID).set({
+      uid: DEPT_ADMIN_UID,
+      fullName: 'Dr. Target Dept Admin',
+      email: 'target.dept@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 1500),
+      updatedAt: new Date(Date.now() - 1500),
+    });
+  });
+
+  const superAdminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+
+  // Super Admin CAN reassign and deactivate/reactivate department_admin
+  await assertSucceeds(
+    superAdminDb.collection('admins').doc(DEPT_ADMIN_UID).update({
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_cs',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertSucceeds(
+    superAdminDb.collection('admins').doc(DEPT_ADMIN_UID).update({
+      isActive: false,
+      updatedAt: new Date(Date.now() - 150),
+    })
+  );
+
+  // Super Admin CANNOT promote a department_admin to super_admin
+  await assertFails(
+    superAdminDb.collection('admins').doc(DEPT_ADMIN_UID).update({
+      role: 'super_admin',
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Super Admin CANNOT create a new super_admin from client
+  await assertFails(
+    superAdminDb.collection('admins').doc('new_super_999').set({
+      uid: 'new_super_999',
+      fullName: 'Client Super Admin',
+      email: 'client.super@wcu.edu.et',
+      role: 'super_admin',
+      facultyId: null,
+      departmentId: null,
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 100),
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Super Admin CANNOT deactivate self or modify another Super Admin
+  await assertFails(
+    superAdminDb.collection('admins').doc(ADMIN_UID).update({
+      isActive: false,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    superAdminDb.collection('admins').doc(SECOND_SUPER_UID).update({
+      isActive: false,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+});
+
+test('26. Department Admin cannot read or modify Super Admin or other Department Admin records', async () => {
+  const DEPT_ADMIN_SE_UID = 'dept_admin_se_001';
+  const DEPT_ADMIN_CS_UID = 'dept_admin_cs_001';
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      fullName: 'Primary Super Admin',
+      email: 'super1@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_SE_UID).set({
+      uid: DEPT_ADMIN_SE_UID,
+      fullName: 'SE Admin',
+      email: 'se.admin@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 1500),
+      updatedAt: new Date(Date.now() - 1500),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_CS_UID).set({
+      uid: DEPT_ADMIN_CS_UID,
+      fullName: 'CS Admin',
+      email: 'cs.admin@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_cs',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 1500),
+      updatedAt: new Date(Date.now() - 1500),
+    });
+  });
+
+  const seAdminDb = testEnv.authenticatedContext(DEPT_ADMIN_SE_UID).firestore();
+  await assertFails(seAdminDb.collection('admins').doc(ADMIN_UID).get());
+  await assertFails(seAdminDb.collection('admins').doc(DEPT_ADMIN_CS_UID).get());
+  await assertFails(
+    seAdminDb.collection('admins').doc(ADMIN_UID).update({
+      isActive: false,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    seAdminDb.collection('admins').doc(DEPT_ADMIN_CS_UID).update({
+      isActive: false,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+});
+
+test('27. /system_config bootstrap lock is strictly denied to all client access including Super Admin', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      fullName: 'Primary Super Admin',
+      email: 'super1@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('system_config').doc('super_admin_bootstrap').set({
+      bootstrapped: true,
+      initialSuperAdminUid: ADMIN_UID,
+      initialSuperAdminEmail: 'super1@wcu.edu.et',
+    });
+  });
+
+  const superAdminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const studentDb = testEnv.authenticatedContext(STUDENT_ALICE_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  await assertFails(superAdminDb.collection('system_config').doc('super_admin_bootstrap').get());
+  await assertFails(
+    superAdminDb.collection('system_config').doc('super_admin_bootstrap').set({
+      bootstrapped: false,
+    })
+  );
+  await assertFails(studentDb.collection('system_config').doc('super_admin_bootstrap').get());
+  await assertFails(unauthDb.collection('system_config').doc('super_admin_bootstrap').get());
+});
+
+
 
 

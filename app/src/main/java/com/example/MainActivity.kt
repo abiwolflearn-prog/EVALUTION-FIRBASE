@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Login
@@ -40,10 +41,13 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MarkEmailRead
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -86,6 +90,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -106,6 +113,8 @@ import com.example.ui.theme.WcuGold500
 import com.example.ui.theme.WcuNavy800
 import com.example.ui.theme.WcuNavy900
 import com.example.ui.theme.WcuWhite
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 
 enum class Phase1Screen {
   WELCOME,
@@ -124,7 +133,7 @@ private val EVALUATION_PILLARS = listOf(
   "06" to "Professionalism & Ethics",
 )
 
-private val FACULTIES_AND_DEPTS = mapOf(
+internal val WCU_FACULTIES_AND_DEPTS = mapOf(
   "fac_eng_tech" to ("College of Engineering and Technology (CET)" to listOf(
     "dep_se" to "Software Engineering (SEng)",
     "dep_cs" to "Computer Science (CS)",
@@ -151,6 +160,10 @@ private val FACULTIES_AND_DEPTS = mapOf(
     "dep_plant" to "Plant Science (PLSC)",
   )),
 )
+
+internal val WCU_SEMESTER_OPTIONS = listOf("Semester I", "Semester II", "Summer")
+
+private val FACULTIES_AND_DEPTS = WCU_FACULTIES_AND_DEPTS
 
 private val PHASE2_FILES = listOf(
   "app/google-services.json" to "Provisioned Firebase Android config (project: gen-lang-client-0559010770)",
@@ -195,22 +208,52 @@ fun WcuPhase2AppRoot(
   val sessionState by authViewModel.sessionState.collectAsStateWithLifecycle()
   val isBusy by authViewModel.isBusy.collectAsStateWithLifecycle()
   val feedbackBanner by authViewModel.feedbackBanner.collectAsStateWithLifecycle()
+  val clearCredentialSignal by authViewModel.clearCredentialSignal.collectAsStateWithLifecycle()
+
+  LaunchedEffect(clearCredentialSignal) {
+    if (clearCredentialSignal > 0L) {
+      GoogleCredentialAuthHelper.signOut(
+        credentialManager = credentialManager,
+        scope = coroutineScope,
+      )
+    }
+  }
 
   LaunchedEffect(Unit) {
-    GoogleCredentialAuthHelper.attemptAutoSignIn(
-      context = context,
-      credentialManager = credentialManager,
-      onAuthSuccess = { user ->
-        authViewModel.resolveAuthenticatedUserSession(user)
-      },
-      onUnauthenticated = {},
-      scope = coroutineScope,
-    )
+    if (Firebase.auth.currentUser == null) {
+      GoogleCredentialAuthHelper.attemptAutoSignIn(
+        context = context,
+        credentialManager = credentialManager,
+        onAuthSuccess = { user ->
+          authViewModel.resolveAuthenticatedUserSession(user)
+        },
+        onUnauthenticated = {},
+        scope = coroutineScope,
+      )
+    }
   }
 
   when (val state = sessionState) {
     AuthSessionState.Loading -> {
       WcuSplashScreen()
+    }
+
+    is AuthSessionState.NeedsStudentEmailVerification -> {
+      StudentEmailVerificationGateScreen(
+        email = state.email,
+        profile = state.profile,
+        isBusy = isBusy,
+        isDark = isDark,
+        onToggleDark = onToggleDark,
+        feedbackBanner = feedbackBanner,
+        onClearBanner = authViewModel::clearBanner,
+        onCheckVerification = authViewModel::refreshEmailVerificationStatus,
+        onResendVerification = authViewModel::sendEmailVerification,
+        onSignOut = {
+          authViewModel.signOutCurrentSession()
+          authViewModel.setSuccessBanner("Signed out safely.")
+        },
+      )
     }
 
     is AuthSessionState.AuthenticatedStudent -> {
@@ -236,6 +279,19 @@ fun WcuPhase2AppRoot(
             },
           )
         }
+      } else {
+        StudentEmailVerificationGateScreen(
+          email = state.profile.email,
+          profile = state.profile,
+          isBusy = isBusy,
+          isDark = isDark,
+          onToggleDark = onToggleDark,
+          feedbackBanner = feedbackBanner,
+          onClearBanner = authViewModel::clearBanner,
+          onCheckVerification = authViewModel::refreshEmailVerificationStatus,
+          onResendVerification = authViewModel::sendEmailVerification,
+          onSignOut = authViewModel::signOutCurrentSession,
+        )
       }
     }
 
@@ -285,6 +341,8 @@ fun WcuPhase2AppRoot(
             scope = coroutineScope,
           )
         },
+        onStudentEmailLogin = authViewModel::loginStudentWithEmailAndPassword,
+        onStudentEmailRegister = authViewModel::registerStudentWithEmailAndPassword,
         onCompleteRegistration = authViewModel::completeStudentRegistration,
         onSendPasswordReset = authViewModel::sendPasswordResetEmail,
         onDemoStudentLogin = authViewModel::loginAsDemoStudent,
@@ -313,12 +371,233 @@ fun WcuPhase2AppRoot(
             scope = coroutineScope,
           )
         },
+        onStudentEmailLogin = authViewModel::loginStudentWithEmailAndPassword,
+        onStudentEmailRegister = authViewModel::registerStudentWithEmailAndPassword,
         onCompleteRegistration = authViewModel::completeStudentRegistration,
         onSendPasswordReset = authViewModel::sendPasswordResetEmail,
         onDemoStudentLogin = authViewModel::loginAsDemoStudent,
         onDemoAdminLogin = authViewModel::loginAsDemoDepartmentAdmin,
         onDemoSuperAdminLogin = authViewModel::loginAsDemoSuperAdmin,
       )
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun StudentEmailVerificationGateScreen(
+  email: String,
+  profile: UserProfile?,
+  isBusy: Boolean,
+  isDark: Boolean,
+  onToggleDark: () -> Unit,
+  feedbackBanner: Pair<Boolean, String>?,
+  onClearBanner: () -> Unit,
+  onCheckVerification: () -> Unit,
+  onResendVerification: () -> Unit,
+  onSignOut: () -> Unit,
+) {
+  Scaffold(
+    modifier = Modifier
+      .fillMaxSize()
+      .testTag("student_email_verification_gate_screen"),
+    contentWindowInsets = WindowInsets.safeDrawing,
+    topBar = {
+      TopAppBar(
+        title = {
+          Column {
+            Text(
+              text = "Verify Institutional Email",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = WcuWhite,
+            )
+            Text(
+              text = "Firebase Email Verification Required",
+              style = MaterialTheme.typography.labelSmall,
+              color = WcuBlue100,
+            )
+          }
+        },
+        actions = {
+          IconButton(onClick = onToggleDark) {
+            Icon(
+              imageVector = if (isDark) Icons.Default.LightMode else Icons.Default.DarkMode,
+              contentDescription = stringResource(R.string.switch_theme),
+              tint = WcuWhite,
+            )
+          }
+          IconButton(
+            onClick = onSignOut,
+            modifier = Modifier.testTag("verify_gate_top_sign_out_button"),
+          ) {
+            Icon(
+              imageVector = Icons.AutoMirrored.Filled.Logout,
+              contentDescription = "Sign Out",
+              tint = WcuWhite,
+            )
+          }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = WcuNavy900),
+      )
+    },
+  ) { innerPadding ->
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(innerPadding),
+      contentAlignment = Alignment.TopCenter,
+    ) {
+      LazyColumn(
+        modifier = Modifier
+          .fillMaxWidth()
+          .widthIn(max = 600.dp)
+          .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+      ) {
+        item { Spacer(modifier = Modifier.height(4.dp)) }
+
+        item {
+          WcuUniversityBanner(
+            title = "Confirm Your @wcu.edu.et Email",
+            subtitle = "Verify email ownership before accessing your Student Dashboard",
+          )
+        }
+
+        if (feedbackBanner != null) {
+          item {
+            FeedbackBannerCard(
+              isError = feedbackBanner.first,
+              message = feedbackBanner.second,
+              onDismiss = onClearBanner,
+            )
+          }
+        }
+
+        item {
+          Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+          ) {
+            Column(
+              modifier = Modifier.padding(18.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.MarkEmailRead,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                  text = "Verification Link Sent",
+                  style = MaterialTheme.typography.titleMedium,
+                  fontWeight = FontWeight.Bold,
+                )
+              }
+              Text(
+                text = "We sent a Firebase verification link to:",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              Text(
+                text = email,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+              )
+              Text(
+                text = "1. Open your Wachemo University email inbox (check Spam/Junk if needed).\n2. Click the verification link sent by Firebase.\n3. Return here and tap 'I Have Verified My Email — Continue'.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+
+              if (profile != null) {
+                Surface(
+                  color = MaterialTheme.colorScheme.surfaceVariant,
+                  shape = RoundedCornerShape(12.dp),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                  ) {
+                    Text(
+                      text = "Saved Registration Summary",
+                      style = MaterialTheme.typography.labelMedium,
+                      fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                      text = "${profile.fullName} • ${profile.studentId}",
+                      style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                      text = "Academic Year: ${profile.academicYear.ifBlank { "2026/27" }} • ${profile.semester.ifBlank { "Semester I" }} • Status: ${profile.normalizedRegistrationStatus}",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                }
+              }
+
+              Button(
+                onClick = onCheckVerification,
+                enabled = !isBusy,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(50.dp)
+                  .testTag("verify_email_continue_button"),
+                shape = RoundedCornerShape(12.dp),
+              ) {
+                if (isBusy) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(22.dp),
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    strokeWidth = 2.dp,
+                  )
+                } else {
+                  Icon(Icons.Default.Refresh, contentDescription = null)
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text("I Have Verified My Email — Continue")
+                }
+              }
+
+              OutlinedButton(
+                onClick = onResendVerification,
+                enabled = !isBusy,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(48.dp)
+                  .testTag("verify_email_resend_button"),
+                shape = RoundedCornerShape(12.dp),
+              ) {
+                Icon(Icons.Default.MarkEmailRead, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Resend Verification Email")
+              }
+
+              OutlinedButton(
+                onClick = onSignOut,
+                enabled = !isBusy,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(48.dp)
+                  .testTag("verify_email_sign_out_button"),
+                shape = RoundedCornerShape(12.dp),
+              ) {
+                Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Sign Out")
+              }
+            }
+          }
+        }
+
+        item { Spacer(modifier = Modifier.height(16.dp)) }
+      }
     }
   }
 }
@@ -334,7 +613,9 @@ fun WcuUnauthenticatedShell(
   feedbackBanner: Pair<Boolean, String>?,
   onClearBanner: () -> Unit,
   onGoogleSignIn: (String) -> Unit,
-  onCompleteRegistration: (String, String, String, String, String, Int) -> Unit,
+  onStudentEmailLogin: (String, String) -> Unit = { _, _ -> },
+  onStudentEmailRegister: (String, String, String, String, String, String, String, Int, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+  onCompleteRegistration: (String, String, String, String, String, Int, String, String) -> Unit,
   onSendPasswordReset: (String) -> Unit,
 ) {
   var currentScreen by rememberSaveable(initialScreen) { mutableStateOf(initialScreen) }
@@ -457,6 +738,7 @@ fun WcuUnauthenticatedShell(
           onClearBanner = onClearBanner,
           onRoleChange = { loginRole = it },
           onGoogleSignIn = { onGoogleSignIn(loginRole) },
+          onStudentEmailLogin = onStudentEmailLogin,
           onForgotPassword = { currentScreen = Phase1Screen.FORGOT_PASSWORD },
           onGoToRegister = { currentScreen = Phase1Screen.REGISTER },
         )
@@ -466,7 +748,7 @@ fun WcuUnauthenticatedShell(
           isBusy = isBusy,
           feedbackBanner = feedbackBanner,
           onClearBanner = onClearBanner,
-          onGoogleSignInFirst = { onGoogleSignIn(UserProfile.ROLE_STUDENT) },
+          onStudentEmailRegister = onStudentEmailRegister,
           onSubmitProfile = onCompleteRegistration,
           onBackToLogin = {
             loginRole = UserProfile.ROLE_STUDENT
@@ -1050,60 +1332,62 @@ fun WelcomePreviewScreen(
       }
     }
 
-    // Quick Demo Login Section (Preserved)
-    item {
-      Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-      ) {
-        Column(
-          modifier = Modifier.padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp),
+    // Quick Demo Login Section — Strictly Development/Testing Builds Only (BuildConfig.DEBUG)
+    if (BuildConfig.DEBUG) {
+      item {
+        Card(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(16.dp),
         ) {
-          Text(
-            text = "Instant Demo Access",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.Bold,
-          )
-          Button(
-            onClick = onDemoStudentLogin,
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(50.dp)
-              .testTag("demo_student_login_button"),
-            shape = RoundedCornerShape(12.dp),
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Icon(Icons.Default.School, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Demo Student Login")
-          }
+            Text(
+              text = "Instant Demo Access (Debug Only)",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+            )
+            Button(
+              onClick = onDemoStudentLogin,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .testTag("demo_student_login_button"),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Icon(Icons.Default.School, contentDescription = null)
+              Spacer(modifier = Modifier.width(8.dp))
+              Text("Demo Student Login")
+            }
 
-          Button(
-            onClick = onDemoAdminLogin,
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(50.dp)
-              .testTag("demo_admin_login_button"),
-            colors = ButtonDefaults.buttonColors(containerColor = WcuNavy800, contentColor = WcuWhite),
-            shape = RoundedCornerShape(12.dp),
-          ) {
-            Icon(Icons.Default.VerifiedUser, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Demo Admin Login (Department Admin)")
-          }
+            Button(
+              onClick = onDemoAdminLogin,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .testTag("demo_admin_login_button"),
+              colors = ButtonDefaults.buttonColors(containerColor = WcuNavy800, contentColor = WcuWhite),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Icon(Icons.Default.VerifiedUser, contentDescription = null)
+              Spacer(modifier = Modifier.width(8.dp))
+              Text("Demo Admin Login (Department Admin)")
+            }
 
-          Button(
-            onClick = onDemoSuperAdminLogin,
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(50.dp)
-              .testTag("demo_super_admin_login_button"),
-            colors = ButtonDefaults.buttonColors(containerColor = WcuNavy900, contentColor = WcuGold500),
-            shape = RoundedCornerShape(12.dp),
-          ) {
-            Icon(Icons.Default.Security, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Demo Super Admin Login")
+            Button(
+              onClick = onDemoSuperAdminLogin,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .testTag("demo_super_admin_login_button"),
+              colors = ButtonDefaults.buttonColors(containerColor = WcuNavy900, contentColor = WcuGold500),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              Icon(Icons.Default.Security, contentDescription = null)
+              Spacer(modifier = Modifier.width(8.dp))
+              Text("Demo Super Admin Login")
+            }
           }
         }
       }
@@ -1121,9 +1405,14 @@ fun LoginPreviewScreen(
   onClearBanner: () -> Unit,
   onRoleChange: (String) -> Unit,
   onGoogleSignIn: () -> Unit,
+  onStudentEmailLogin: (String, String) -> Unit = { _, _ -> },
   onForgotPassword: () -> Unit,
   onGoToRegister: () -> Unit,
 ) {
+  var studentEmail by rememberSaveable { mutableStateOf("") }
+  var studentPassword by rememberSaveable { mutableStateOf("") }
+  var passwordVisible by rememberSaveable { mutableStateOf(false) }
+
   LazyColumn(
     modifier = Modifier
       .fillMaxWidth()
@@ -1140,7 +1429,11 @@ fun LoginPreviewScreen(
         } else {
           "Student Portal Sign In"
         },
-        subtitle = "Authenticate via Firebase Auth & Google Credential Manager",
+        subtitle = if (selectedRole == UserProfile.ROLE_ADMIN) {
+          "Authenticate via Firebase Auth & Google Credential Manager"
+        } else {
+          "Sign in with your Wachemo University Email (@wcu.edu.et) & Password"
+        },
       )
     }
 
@@ -1221,53 +1514,109 @@ fun LoginPreviewScreen(
           modifier = Modifier.padding(16.dp),
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-          Text(
-            text = if (selectedRole == UserProfile.ROLE_ADMIN) {
-              "Sign in with your authorized Wachemo University Administrator Google Account"
-            } else {
-              "Sign in with your Wachemo University Google Account"
-            },
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-          )
+          if (selectedRole == UserProfile.ROLE_ADMIN) {
+            Text(
+              text = "Sign in with your authorized Wachemo University Administrator Google Account",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
 
-          Button(
-            onClick = onGoogleSignIn,
-            enabled = !isBusy,
-            modifier = Modifier
-              .fillMaxWidth()
-              .height(50.dp)
-              .testTag("google_sign_in_button"),
-            shape = RoundedCornerShape(12.dp),
-          ) {
-            if (isBusy) {
-              CircularProgressIndicator(
-                modifier = Modifier.size(22.dp),
-                color = MaterialTheme.colorScheme.onPrimary,
-                strokeWidth = 2.dp,
-              )
-            } else {
-              Icon(Icons.Default.AccountCircle, contentDescription = null)
-              Spacer(modifier = Modifier.width(8.dp))
-              Text(
-                if (selectedRole == UserProfile.ROLE_ADMIN) {
-                  "Sign in with Google (Verify Admin)"
-                } else {
-                  "Sign in with Google"
-                },
-              )
-            }
-          }
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-          ) {
-            TextButton(
-              onClick = onForgotPassword,
-              modifier = Modifier.testTag("login_forgot_password_link"),
+            Button(
+              onClick = onGoogleSignIn,
+              enabled = !isBusy,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .testTag("google_sign_in_button"),
+              shape = RoundedCornerShape(12.dp),
             ) {
-              Text(stringResource(R.string.forgot_password))
+              if (isBusy) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(22.dp),
+                  color = MaterialTheme.colorScheme.onPrimary,
+                  strokeWidth = 2.dp,
+                )
+              } else {
+                Icon(Icons.Default.AccountCircle, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Sign in with Google (Verify Admin)")
+              }
+            }
+          } else {
+            Text(
+              text = "Sign in with your Wachemo University Email & Password",
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
+
+            OutlinedTextField(
+              value = studentEmail,
+              onValueChange = { studentEmail = it },
+              label = { Text("Wachemo University Email") },
+              placeholder = { Text("student.name@wcu.edu.et") },
+              singleLine = true,
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("student_login_email_input"),
+            )
+
+            OutlinedTextField(
+              value = studentPassword,
+              onValueChange = { studentPassword = it },
+              label = { Text("Password") },
+              singleLine = true,
+              visualTransformation = if (passwordVisible) {
+                VisualTransformation.None
+              } else {
+                PasswordVisualTransformation()
+              },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              trailingIcon = {
+                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                  Icon(
+                    imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    contentDescription = if (passwordVisible) "Hide password" else "Show password",
+                  )
+                }
+              },
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("student_login_password_input"),
+            )
+
+            Button(
+              onClick = { onStudentEmailLogin(studentEmail, studentPassword) },
+              enabled = !isBusy,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .testTag("student_email_login_button"),
+              shape = RoundedCornerShape(12.dp),
+            ) {
+              if (isBusy) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(22.dp),
+                  color = MaterialTheme.colorScheme.onPrimary,
+                  strokeWidth = 2.dp,
+                )
+              } else {
+                Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Sign In as Student")
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.End,
+            ) {
+              TextButton(
+                onClick = onForgotPassword,
+                modifier = Modifier.testTag("login_forgot_password_link"),
+              ) {
+                Text(stringResource(R.string.forgot_password))
+              }
             }
           }
         }
@@ -1284,7 +1633,7 @@ fun LoginPreviewScreen(
             .testTag("login_go_to_register_button"),
           shape = RoundedCornerShape(12.dp),
         ) {
-          Text("Complete Student Profile Registration")
+          Text("Create New Student Account (@wcu.edu.et)")
         }
       }
     }
@@ -1300,8 +1649,8 @@ fun RegisterPreviewScreen(
   isBusy: Boolean,
   feedbackBanner: Pair<Boolean, String>?,
   onClearBanner: () -> Unit,
-  onGoogleSignInFirst: () -> Unit,
-  onSubmitProfile: (String, String, String, String, String, Int) -> Unit,
+  onStudentEmailRegister: (String, String, String, String, String, String, String, Int, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
+  onSubmitProfile: (String, String, String, String, String, Int, String, String) -> Unit,
   onBackToLogin: () -> Unit,
 ) {
   var fullName by rememberSaveable(onboardingState?.displayName) {
@@ -1311,6 +1660,10 @@ fun RegisterPreviewScreen(
   var email by rememberSaveable(onboardingState?.email) {
     mutableStateOf(onboardingState?.email.orEmpty())
   }
+  var password by rememberSaveable { mutableStateOf("") }
+  var confirmPassword by rememberSaveable { mutableStateOf("") }
+  var passwordVisible by rememberSaveable { mutableStateOf(false) }
+
   val facultyKeys = FACULTIES_AND_DEPTS.keys.toList()
   var selectedFacultyId by rememberSaveable { mutableStateOf(facultyKeys.first()) }
   val availableDepts = FACULTIES_AND_DEPTS[selectedFacultyId]?.second.orEmpty()
@@ -1318,9 +1671,12 @@ fun RegisterPreviewScreen(
     mutableStateOf(availableDepts.firstOrNull()?.first.orEmpty())
   }
   var selectedYear by rememberSaveable { mutableStateOf(3) }
+  var academicYear by rememberSaveable { mutableStateOf("2026/27") }
+  var selectedSemester by rememberSaveable { mutableStateOf(WCU_SEMESTER_OPTIONS.first()) }
 
   var facultyExpanded by remember { mutableStateOf(false) }
   var deptExpanded by remember { mutableStateOf(false) }
+  var semesterExpanded by remember { mutableStateOf(false) }
 
   LazyColumn(
     modifier = Modifier
@@ -1333,8 +1689,8 @@ fun RegisterPreviewScreen(
 
     item {
       WcuUniversityBanner(
-        title = "Student Profile Registration",
-        subtitle = "Creates a verified 'student' role document at /users/{uid}",
+        title = "Student Account Registration",
+        subtitle = "Email & Password Registration (@wcu.edu.et) • Admin Approval Required",
       )
     }
 
@@ -1348,43 +1704,20 @@ fun RegisterPreviewScreen(
       }
     }
 
-    if (onboardingState == null) {
-      item {
-        Card(
-          modifier = Modifier.fillMaxWidth(),
-          colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-          ),
-          shape = RoundedCornerShape(14.dp),
-        ) {
-          Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Text(
-              text = "Step 1: Authenticate with Google",
-              style = MaterialTheme.typography.titleSmall,
-              fontWeight = FontWeight.Bold,
-              color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-            Text(
-              text = "Authenticate your Google account first via Credential Manager, then submit your Wachemo University Student ID and academic placement to Cloud Firestore.",
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-            Button(
-              onClick = onGoogleSignInFirst,
-              enabled = !isBusy,
-              modifier = Modifier
-                .fillMaxWidth()
-                .testTag("register_google_sign_in_button"),
-            ) {
-              Icon(Icons.Default.AccountCircle, contentDescription = null)
-              Spacer(modifier = Modifier.width(8.dp))
-              Text("Sign in with Google to Register")
-            }
-          }
-        }
+    item {
+      Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+          containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        ),
+        shape = RoundedCornerShape(12.dp),
+      ) {
+        Text(
+          text = "Students register using official @wcu.edu.et email and password only. After verifying your email, your academic details remain PENDING until an authorized administrator approves them.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSecondaryContainer,
+          modifier = Modifier.padding(14.dp),
+        )
       }
     }
 
@@ -1398,7 +1731,7 @@ fun RegisterPreviewScreen(
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
           Text(
-            text = "Student Academic Profile (/users/{uid})",
+            text = "Student Account & Academic Details",
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.Bold,
           )
@@ -1415,6 +1748,61 @@ fun RegisterPreviewScreen(
           )
 
           OutlinedTextField(
+            value = email,
+            onValueChange = { if (onboardingState == null) email = it },
+            readOnly = onboardingState != null,
+            label = { Text("Wachemo University Email (@wcu.edu.et)") },
+            placeholder = { Text("student.name@wcu.edu.et") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("register_email_input"),
+          )
+
+          if (onboardingState == null) {
+            OutlinedTextField(
+              value = password,
+              onValueChange = { password = it },
+              label = { Text("Password (min 6 characters)") },
+              singleLine = true,
+              visualTransformation = if (passwordVisible) {
+                VisualTransformation.None
+              } else {
+                PasswordVisualTransformation()
+              },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              trailingIcon = {
+                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                  Icon(
+                    imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    contentDescription = if (passwordVisible) "Hide password" else "Show password",
+                  )
+                }
+              },
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("register_password_input"),
+            )
+
+            OutlinedTextField(
+              value = confirmPassword,
+              onValueChange = { confirmPassword = it },
+              label = { Text("Confirm Password") },
+              singleLine = true,
+              visualTransformation = if (passwordVisible) {
+                VisualTransformation.None
+              } else {
+                PasswordVisualTransformation()
+              },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("register_confirm_password_input"),
+            )
+          }
+
+          OutlinedTextField(
             value = studentId,
             onValueChange = { studentId = it },
             label = { Text("Wachemo University Student ID") },
@@ -1423,17 +1811,6 @@ fun RegisterPreviewScreen(
             modifier = Modifier
               .fillMaxWidth()
               .testTag("register_student_id_input"),
-          )
-
-          OutlinedTextField(
-            value = email,
-            onValueChange = { email = it },
-            label = { Text("Institutional Email Address") },
-            placeholder = { Text("student.name@wcu.edu.et") },
-            singleLine = true,
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("register_email_input"),
           )
 
           ExposedDropdownMenuBox(
@@ -1502,6 +1879,11 @@ fun RegisterPreviewScreen(
             }
           }
 
+          Text(
+            text = "Year of Study",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1515,16 +1897,77 @@ fun RegisterPreviewScreen(
             }
           }
 
+          OutlinedTextField(
+            value = academicYear,
+            onValueChange = { academicYear = it },
+            label = { Text("Academic Year") },
+            placeholder = { Text("e.g., 2026/27") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("register_academic_year_input"),
+          )
+
+          ExposedDropdownMenuBox(
+            expanded = semesterExpanded,
+            onExpandedChange = { semesterExpanded = !semesterExpanded },
+          ) {
+            OutlinedTextField(
+              value = selectedSemester,
+              onValueChange = {},
+              readOnly = true,
+              label = { Text("Semester") },
+              trailingIcon = {
+                ExposedDropdownMenuDefaults.TrailingIcon(expanded = semesterExpanded)
+              },
+              modifier = Modifier
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                .fillMaxWidth()
+                .testTag("register_semester_dropdown"),
+            )
+            ExposedDropdownMenu(
+              expanded = semesterExpanded,
+              onDismissRequest = { semesterExpanded = false },
+            ) {
+              WCU_SEMESTER_OPTIONS.forEach { sem ->
+                DropdownMenuItem(
+                  text = { Text(sem) },
+                  onClick = {
+                    selectedSemester = sem
+                    semesterExpanded = false
+                  },
+                )
+              }
+            }
+          }
+
           Button(
             onClick = {
-              onSubmitProfile(
-                fullName,
-                email,
-                studentId,
-                selectedFacultyId,
-                selectedDepartmentId,
-                selectedYear,
-              )
+              if (onboardingState == null) {
+                onStudentEmailRegister(
+                  fullName,
+                  email,
+                  password,
+                  confirmPassword,
+                  studentId,
+                  selectedFacultyId,
+                  selectedDepartmentId,
+                  selectedYear,
+                  academicYear,
+                  selectedSemester,
+                )
+              } else {
+                onSubmitProfile(
+                  fullName,
+                  email,
+                  studentId,
+                  selectedFacultyId,
+                  selectedDepartmentId,
+                  selectedYear,
+                  academicYear,
+                  selectedSemester,
+                )
+              }
             },
             enabled = !isBusy,
             modifier = Modifier
@@ -1540,7 +1983,13 @@ fun RegisterPreviewScreen(
                 strokeWidth = 2.dp,
               )
             } else {
-              Text("Save Student Profile to Cloud Firestore")
+              Text(
+                if (onboardingState == null) {
+                  "Register Student Account"
+                } else {
+                  "Save Student Profile to Cloud Firestore"
+                },
+              )
             }
           }
         }

@@ -53,6 +53,9 @@ class UserProfileRepositoryRuleTest : FirestoreEmulatorTestBase() {
     assertEquals("Abebe Kebede", profile.fullName)
     assertEquals("WCU/1420/16", profile.studentId)
     assertEquals(UserProfile.ROLE_STUDENT, profile.role)
+    assertEquals(UserProfile.STATUS_PENDING, profile.registrationStatus)
+    assertEquals(UserProfileRepository.DEFAULT_ACADEMIC_YEAR, profile.academicYear)
+    assertEquals(UserProfileRepository.DEFAULT_SEMESTER, profile.semester)
     assertTrue(profile.isActive)
   }
 
@@ -303,6 +306,123 @@ class UserProfileRepositoryRuleTest : FirestoreEmulatorTestBase() {
     val fsEx = checkNotNull(crossReadResult.exceptionOrNull()?.unwrapFirestoreException())
     assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, fsEx.code)
   }
+
+  @Test
+  fun `14 student wcu email enforcement self-approval block admin reject student resubmit and admin approve`() =
+    runBlocking {
+      // 1. Non-@wcu.edu.et email must be rejected
+      val gmailEmail = "student_${UUID.randomUUID().toString().take(8)}@gmail.com"
+      signInTestUser(gmailEmail)
+      val userRepo = UserProfileRepository(firestore, auth)
+      val nonWcuResult =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          userRepo.createStudentProfile(
+            fullName = "External User",
+            email = gmailEmail,
+            studentId = "WCU/8001/16",
+            facultyId = "fac_eng_tech",
+            departmentId = "dep_se",
+            yearOfStudy = 2,
+            academicYear = "2026/27",
+            semester = "Semester I",
+          )
+        }
+      assertTrue("Non-@wcu.edu.et student email must be rejected", nonWcuResult.isFailure)
+
+      // 2. Valid @wcu.edu.et student registers -> status defaults to PENDING
+      val studentEmail = "lifecycle_${UUID.randomUUID().toString().take(8)}@wcu.edu.et"
+      val studentUid = signInVerifiedTestUser(studentEmail)
+      val created =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          userRepo
+            .createStudentProfile(
+              fullName = "Selamawit Bekele",
+              email = studentEmail,
+              studentId = "WCU/8821/16",
+              facultyId = "fac_eng_tech",
+              departmentId = "dep_se",
+              yearOfStudy = 3,
+              academicYear = "2026/27",
+              semester = "Semester I",
+            )
+            .getOrThrow()
+        }
+      assertEquals(UserProfile.STATUS_PENDING, created.registrationStatus)
+
+      // 3. Student cannot self-approve in Firestore
+      try {
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          firestore
+            .collection("users")
+            .document(studentUid)
+            .update(
+              mapOf(
+                "registrationStatus" to UserProfile.STATUS_APPROVED,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            )
+            .await()
+        }
+        fail("Expected PERMISSION_DENIED when student attempts to self-approve")
+      } catch (e: Exception) {
+        val fsEx = checkNotNull(e.unwrapFirestoreException())
+        assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, fsEx.code)
+      }
+
+      // 4. Super Admin rejects student with reason
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val adminRepo = AdminManagementRepository(firestore, auth)
+      val superAdminRecord = checkNotNull(userRepo.resolveAdminAccountRecord().getOrThrow())
+      val rejected =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo
+            .reviewStudentAcademicRegistration(
+              studentUid = studentUid,
+              approve = false,
+              rejectionReason = "Incorrect semester selected",
+              adminRecord = superAdminRecord,
+            )
+            .getOrThrow()
+        }
+      assertEquals(UserProfile.STATUS_REJECTED, rejected.registrationStatus)
+      assertEquals("Incorrect semester selected", rejected.rejectionReason)
+
+      // 5. Rejected student corrects and resubmits academic info -> status resets to PENDING
+      signInVerifiedTestUser(studentEmail)
+      val resubmitted =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          userRepo
+            .resubmitRejectedAcademicProfile(
+              fullName = "Selamawit Bekele",
+              studentId = "WCU/8821/17",
+              facultyId = "fac_eng_tech",
+              departmentId = "dep_se",
+              yearOfStudy = 3,
+              academicYear = "2026/27",
+              semester = "Semester II",
+            )
+            .getOrThrow()
+        }
+      assertEquals(UserProfile.STATUS_PENDING, resubmitted.registrationStatus)
+      assertEquals("", resubmitted.rejectionReason)
+      assertEquals("Semester II", resubmitted.semester)
+      assertEquals("WCU/8821/17", resubmitted.studentId)
+
+      // 6. Super Admin approves student -> status becomes APPROVED
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val approved =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo
+            .reviewStudentAcademicRegistration(
+              studentUid = studentUid,
+              approve = true,
+              adminRecord = superAdminRecord,
+            )
+            .getOrThrow()
+        }
+      assertEquals(UserProfile.STATUS_APPROVED, approved.registrationStatus)
+      assertEquals("", approved.rejectionReason)
+    }
 
   private companion object {
     const val DEFAULT_TIMEOUT_MS = 5000L

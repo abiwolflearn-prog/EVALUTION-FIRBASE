@@ -192,6 +192,11 @@ class AcademicDirectoryRepository(
     studentProfile: UserProfile,
   ): Result<TeacherProfileDetails?> = runCatching {
     requireUserId()
+    if (!studentProfile.isRegistrationApproved) {
+      throw SecurityException(
+        "Your academic registration must be APPROVED by an administrator before accessing department teachers."
+      )
+    }
     val cleanTeacherId = teacherId.trim()
     if (cleanTeacherId.isEmpty()) return@runCatching null
 
