@@ -68,11 +68,11 @@ fun AuthNavigationGraph(
   isBusy: Boolean,
   feedbackBanner: Pair<Boolean, String>?,
   onClearBanner: () -> Unit,
-  onGoogleSignIn: (String) -> Unit,
+  onAdminEmailLogin: (String, String) -> Unit = { _, _ -> },
   onStudentEmailLogin: (String, String) -> Unit = { _, _ -> },
   onStudentEmailRegister: (String, String, String, String, String, String, String, Int, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
   onCompleteRegistration: (String, String, String, String, String, Int, String, String) -> Unit,
-  onSendPasswordReset: (String) -> Unit,
+  onSendPasswordReset: (String, String) -> Unit,
   onDemoStudentLogin: () -> Unit = {},
   onDemoAdminLogin: () -> Unit = {},
   onDemoSuperAdminLogin: () -> Unit = {},
@@ -144,7 +144,7 @@ fun AuthNavigationGraph(
               text =
                 when (currentRoute) {
                   WcuRoutes.ROUTE_WELCOME -> "Role Selection • Student, Dept Admin & Super Admin"
-                  WcuRoutes.ROUTE_LOGIN -> "Student Email/Password • Admin Google Sign-In"
+                  WcuRoutes.ROUTE_LOGIN -> "Firebase Email & Password Authentication"
                   WcuRoutes.ROUTE_STUDENT_REGISTRATION -> "@wcu.edu.et Email Registration"
                   WcuRoutes.ROUTE_FORGOT_PASSWORD -> "Firebase Password Recovery"
                   else -> "Zero-Trust Firestore Security Rules"
@@ -251,9 +251,10 @@ fun AuthNavigationGraph(
             feedbackBanner = feedbackBanner,
             onClearBanner = onClearBanner,
             onRoleChange = { loginRole = it },
-            onGoogleSignIn = { onGoogleSignIn(loginRole) },
+            onAdminEmailLogin = onAdminEmailLogin,
             onStudentEmailLogin = onStudentEmailLogin,
             onForgotPassword = {
+              onClearBanner()
               navController.navigate(WcuRoutes.ROUTE_FORGOT_PASSWORD)
             },
             onGoToRegister = {
@@ -265,10 +266,13 @@ fun AuthNavigationGraph(
         // Section 5: Forgot Password
         composable(WcuRoutes.ROUTE_FORGOT_PASSWORD) {
           ForgotPasswordPreviewScreen(
+            selectedRole = loginRole,
             isBusy = isBusy,
             feedbackBanner = feedbackBanner,
-            onSendPasswordReset = onSendPasswordReset,
+            onClearBanner = onClearBanner,
+            onSendPasswordReset = { email -> onSendPasswordReset(email, loginRole) },
             onBackToLogin = {
+              onClearBanner()
               if (!navController.popBackStack()) {
                 navigateSingleTop(WcuRoutes.ROUTE_LOGIN)
               }

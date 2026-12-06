@@ -323,21 +323,48 @@ class UserProfileRepository(
   }
 
   /**
-   * Resolves the trusted Administrator Authorization Record strictly from `/admins/{uid}`.
-   * Never trusts client-supplied role, facultyId, departmentId, or hardcoded email bypasses.
-   *
-   * Requirements:
-   * - `/admins/{uid}` document must exist and have `isActive == true`.
-   * - `role` must be explicitly `super_admin` or `department_admin`.
-   * - `department_admin` must have non-blank `facultyId` and `departmentId`.
-   * - Returns `null` for missing, inactive, or malformed records (immediately denying/revoking admin access).
+   * Result of verifying an authenticated Firebase user against the trusted `/admins/{uid}`
+   * collection in the named Cloud Firestore database.
    */
-  suspend fun resolveAdminAccountRecord(): Result<AdminAccountRecord?> = runCatching {
-    val currentUser =
-      auth.currentUser ?: throw IllegalStateException("No authenticated user session.")
-    val uid = currentUser.uid
+  sealed interface AdminAuthorizationResult {
+    data class Authorized(val record: AdminAccountRecord) : AdminAuthorizationResult
 
-    val adminDocRef = db.collection(COLLECTION_ADMINS).document(uid)
+    data class Denied(
+      val reason: String,
+      val denialCode: DenialCode,
+    ) : AdminAuthorizationResult
+
+    enum class DenialCode {
+      NOT_AUTHENTICATED,
+      NOT_FOUND,
+      UID_MISMATCH,
+      INACTIVE,
+      INVALID_ROLE,
+      INVALID_DEPARTMENT_ASSIGNMENT,
+      READ_ERROR,
+    }
+  }
+
+  /**
+   * Verifies the currently authenticated Firebase Auth user against `/admins/{uid}` in Cloud Firestore:
+   * 1. Document `/admins/{uid}` must exist.
+   * 2. Document `uid` field must match Firebase Auth UID.
+   * 3. Document `isActive` field must be explicitly `true`.
+   * 4. Document `role` field must be explicitly `super_admin` or `department_admin`.
+   * 5. For `department_admin`, `facultyId` and `departmentId` must be non-blank and `/departments/{departmentId}`
+   *    must exist, be active, and belong to `facultyId`.
+   *
+   * Never grants privileges based on email address or client-supplied claims.
+   */
+  suspend fun verifyAdministratorAuthorization(): Result<AdminAuthorizationResult> = runCatching {
+    val currentUser = auth.currentUser
+      ?: return@runCatching AdminAuthorizationResult.Denied(
+        reason = "No authenticated Firebase session.",
+        denialCode = AdminAuthorizationResult.DenialCode.NOT_AUTHENTICATED,
+      )
+    val authUid = currentUser.uid
+
+    val adminDocRef = db.collection(COLLECTION_ADMINS).document(authUid)
     val adminDocSnapshot =
       try {
         adminDocRef.get().await()
@@ -345,28 +372,118 @@ class UserProfileRepository(
         throw e
       } catch (e: Exception) {
         handleFirestoreError(e, OperationType.GET, adminDocRef.path)
-        null
+        return@runCatching AdminAuthorizationResult.Denied(
+          reason = "Access Denied: Unable to verify administrator authorization record.",
+          denialCode = AdminAuthorizationResult.DenialCode.READ_ERROR,
+        )
       }
 
-    if (adminDocSnapshot == null || !adminDocSnapshot.exists()) {
-      return@runCatching null
+    if (!adminDocSnapshot.exists()) {
+      return@runCatching AdminAuthorizationResult.Denied(
+        reason =
+          "Access Denied: This account is not registered as an authorized Wachemo University administrator.",
+        denialCode = AdminAuthorizationResult.DenialCode.NOT_FOUND,
+      )
+    }
+
+    val docUid = adminDocSnapshot.getString("uid")?.trim().orEmpty()
+    if (docUid.isBlank() || docUid != authUid) {
+      return@runCatching AdminAuthorizationResult.Denied(
+        reason = "Access Denied: Administrator authorization UID mismatch.",
+        denialCode = AdminAuthorizationResult.DenialCode.UID_MISMATCH,
+      )
+    }
+
+    val rawIsActive = adminDocSnapshot.getBoolean("isActive")
+    if (rawIsActive != true) {
+      return@runCatching AdminAuthorizationResult.Denied(
+        reason = "Access Denied: This administrator account is inactive or has been deactivated.",
+        denialCode = AdminAuthorizationResult.DenialCode.INACTIVE,
+      )
+    }
+
+    val rawRole = adminDocSnapshot.getString("role")?.trim().orEmpty()
+    if (rawRole != UserProfile.ROLE_SUPER_ADMIN && rawRole != UserProfile.ROLE_DEPARTMENT_ADMIN) {
+      return@runCatching AdminAuthorizationResult.Denied(
+        reason = "Access Denied: Administrator record does not have a valid role.",
+        denialCode = AdminAuthorizationResult.DenialCode.INVALID_ROLE,
+      )
+    }
+
+    val rawFacultyId = adminDocSnapshot.getString("facultyId")?.trim()?.takeIf { it.isNotBlank() }
+    val rawDepartmentId =
+      adminDocSnapshot.getString("departmentId")?.trim()?.takeIf { it.isNotBlank() }
+
+    if (rawRole == UserProfile.ROLE_DEPARTMENT_ADMIN) {
+      if (rawFacultyId.isNullOrBlank() || rawDepartmentId.isNullOrBlank()) {
+        return@runCatching AdminAuthorizationResult.Denied(
+          reason =
+            "Access Denied: Department Administrator account is missing a valid faculty or department assignment.",
+          denialCode = AdminAuthorizationResult.DenialCode.INVALID_DEPARTMENT_ASSIGNMENT,
+        )
+      }
+
+      val deptDocRef = db.collection(COLLECTION_DEPARTMENTS).document(rawDepartmentId)
+      val deptSnapshot =
+        try {
+          deptDocRef.get().await()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          handleFirestoreError(e, OperationType.GET, deptDocRef.path)
+          null
+        }
+
+      val deptFacultyId = deptSnapshot?.getString("facultyId")?.trim().orEmpty()
+      val deptActive = deptSnapshot?.getBoolean("isActive") ?: false
+      if (deptSnapshot == null || !deptSnapshot.exists() || !deptActive || deptFacultyId != rawFacultyId) {
+        return@runCatching AdminAuthorizationResult.Denied(
+          reason =
+            "Access Denied: Department Administrator's assigned department ($rawDepartmentId) is invalid or inactive.",
+          denialCode = AdminAuthorizationResult.DenialCode.INVALID_DEPARTMENT_ASSIGNMENT,
+        )
+      }
     }
 
     val parsed =
       adminDocSnapshot.toObject(
         AdminAccountRecord::class.java,
         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-      ) ?: return@runCatching null
+      ) ?: return@runCatching AdminAuthorizationResult.Denied(
+        reason = "Access Denied: Malformed administrator record.",
+        denialCode = AdminAuthorizationResult.DenialCode.INVALID_ROLE,
+      )
 
-    if (!parsed.isActive) {
-      return@runCatching null
+    val verifiedRecord =
+      parsed.copy(
+        uid = docUid,
+        role = rawRole,
+        facultyId = if (rawRole == UserProfile.ROLE_DEPARTMENT_ADMIN) rawFacultyId else null,
+        departmentId = if (rawRole == UserProfile.ROLE_DEPARTMENT_ADMIN) rawDepartmentId else null,
+        isActive = true,
+      )
+
+    if (!verifiedRecord.isSuperAdmin && !verifiedRecord.isDepartmentAdmin) {
+      return@runCatching AdminAuthorizationResult.Denied(
+        reason = "Access Denied: Administrator record failed authorization checks.",
+        denialCode = AdminAuthorizationResult.DenialCode.INVALID_ROLE,
+      )
     }
 
-    val normalized = parsed.copy(uid = uid)
-    when {
-      normalized.isSuperAdmin -> normalized
-      normalized.isDepartmentAdmin -> normalized
-      else -> null
+    AdminAuthorizationResult.Authorized(verifiedRecord)
+  }
+
+  /**
+   * Resolves the trusted Administrator Authorization Record strictly from `/admins/{uid}`.
+   * Returns `null` for missing, inactive, UID-mismatched, or malformed records.
+   */
+  suspend fun resolveAdminAccountRecord(): Result<AdminAccountRecord?> = runCatching {
+    if (auth.currentUser == null) {
+      throw IllegalStateException("No authenticated user session.")
+    }
+    when (val result = verifyAdministratorAuthorization().getOrThrow()) {
+      is AdminAuthorizationResult.Authorized -> result.record
+      is AdminAuthorizationResult.Denied -> null
     }
   }
 
@@ -382,6 +499,7 @@ class UserProfileRepository(
   companion object {
     const val COLLECTION_USERS = "users"
     const val COLLECTION_ADMINS = "admins"
+    const val COLLECTION_DEPARTMENTS = "departments"
     const val DEFAULT_ACADEMIC_YEAR = "2026/27"
     const val DEFAULT_SEMESTER = "Semester I"
   }

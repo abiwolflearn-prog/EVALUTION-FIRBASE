@@ -12,6 +12,7 @@ import com.example.data.model.UserProfile
 import com.example.data.model.WcuDemoDataProvider
 import com.example.data.repository.UserProfileRepository
 import com.google.firebase.Firebase
+import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
@@ -264,23 +265,39 @@ class AuthViewModel(
     viewModelScope.launch {
       _isBusy.value = true
       val uid = firebaseUser.uid
-      val signedInWithGoogle =
-        firebaseUser.providerData.any { it.providerId == GoogleAuthProvider.PROVIDER_ID }
+      val hasPasswordProvider =
+        firebaseUser.providerData.any { it.providerId == EmailAuthProvider.PROVIDER_ID }
+      val signedInWithGoogleOnly =
+        firebaseUser.providerData.any { it.providerId == GoogleAuthProvider.PROVIDER_ID } &&
+          !hasPasswordProvider
+
+      // Administrators and students authenticate exclusively with Firebase Email & Password.
+      if (signedInWithGoogleOnly) {
+        denyUnauthorizedSession(
+          message =
+            "Access Denied: Google Sign-In is disabled. Please sign in with your Firebase Email & Password.",
+          clearGoogleCredential = true,
+        )
+        return@launch
+      }
 
       // Always verify against the trusted Firestore /admins/{uid} record first on login/session restore
-      val trustedAdminRecord = repository.resolveAdminAccountRecord().getOrNull()
+      val adminAuthzResult = repository.verifyAdministratorAuthorization().getOrNull()
+      val trustedAdminRecord =
+        (adminAuthzResult as? UserProfileRepository.AdminAuthorizationResult.Authorized)?.record
       val requestedAdminLogin =
         requestedRole == UserProfile.ROLE_ADMIN ||
           requestedRole == UserProfile.ROLE_SUPER_ADMIN ||
           requestedRole == UserProfile.ROLE_DEPARTMENT_ADMIN
 
-      // 1. Any Administrator login attempt OR Google Sign-In session MUST match an active /admins/{uid} record.
-      //    (Students authenticate exclusively with @wcu.edu.et Email & Password.)
-      if ((requestedAdminLogin || signedInWithGoogle) && trustedAdminRecord == null) {
+      // 1. Any Administrator login attempt MUST pass full /admins/{uid} verification.
+      if (requestedAdminLogin && trustedAdminRecord == null) {
+        val denialMessage =
+          (adminAuthzResult as? UserProfileRepository.AdminAuthorizationResult.Denied)?.reason
+            ?: "Access Denied: Account (${firebaseUser.email ?: uid}) is not authorized as an active administrator in /admins."
         denyUnauthorizedSession(
-          message =
-            "Access Denied: Account (${firebaseUser.email ?: uid}) is not authorized as an active administrator in /admins. Share UID ($uid) with your Super Admin if you require Department Admin access.",
-          clearGoogleCredential = true,
+          message = denialMessage,
+          clearGoogleCredential = false,
         )
         return@launch
       }
@@ -654,6 +671,150 @@ class AuthViewModel(
     }
   }
 
+  /**
+   * Authenticates an administrator using Firebase Email & Password ONLY (`signInWithEmailAndPassword`).
+   * Never creates administrator accounts automatically and never grants privileges based on email alone.
+   * After Firebase Auth succeeds, verifies `/admins/{uid}` existence, UID match, `isActive == true`,
+   * valid role (`super_admin` or `department_admin`), and valid department assignment for Department Admins.
+   * Rejects and immediately signs out unauthorized, inactive, or student accounts.
+   */
+  fun loginAdminWithEmailAndPassword(
+    email: String,
+    password: String,
+  ) {
+    viewModelScope.launch {
+      authenticateAndAuthorizeAdmin(email = email, password = password)
+    }
+  }
+
+  suspend fun authenticateAndAuthorizeAdmin(
+    email: String,
+    password: String,
+  ): Result<AdminAccountRecord> {
+    val trimmedEmail = email.trim().lowercase()
+    when {
+      trimmedEmail.isBlank() -> {
+        val msg = "Please enter your administrator email address."
+        _feedbackBanner.value = true to msg
+        return Result.failure(IllegalArgumentException(msg))
+      }
+      !isValidEmailAddress(trimmedEmail) -> {
+        val msg = "Please enter a valid institutional email address (e.g., admin.name@wcu.edu.et)."
+        _feedbackBanner.value = true to msg
+        return Result.failure(IllegalArgumentException(msg))
+      }
+      password.isBlank() -> {
+        val msg = "Please enter your password."
+        _feedbackBanner.value = true to msg
+        return Result.failure(IllegalArgumentException(msg))
+      }
+    }
+
+    _isBusy.value = true
+    _feedbackBanner.value = null
+    suppressAuthStateListener = true
+    return try {
+      val authResult = auth.signInWithEmailAndPassword(trimmedEmail, password).await()
+      val user =
+        authResult.user
+          ?: throw IllegalStateException("Sign-in succeeded without a Firebase user session.")
+      val uid = user.uid
+
+      when (val authz = repository.verifyAdministratorAuthorization().getOrThrow()) {
+        is UserProfileRepository.AdminAuthorizationResult.Authorized -> {
+          val record = authz.record
+          val existingProfile = repository.getUserProfile(uid).getOrNull()
+          if (existingProfile != null && !existingProfile.isActive) {
+            val msg = "Access Denied: Your Wachemo University administrator account has been deactivated."
+            denyUnauthorizedSession(msg, clearGoogleCredential = false)
+            return Result.failure(SecurityException(msg))
+          }
+
+          val resolvedRole =
+            if (record.isDepartmentAdmin) {
+              UserProfile.ROLE_DEPARTMENT_ADMIN
+            } else {
+              UserProfile.ROLE_SUPER_ADMIN
+            }
+          val resolvedFacultyId =
+            if (record.isDepartmentAdmin) record.facultyId.orEmpty() else "WCU-SUPER-ADMIN"
+          val resolvedDepartmentId =
+            if (record.isDepartmentAdmin) record.departmentId.orEmpty() else "UNIVERSITY-WIDE"
+
+          val adminProfile =
+            UserProfile(
+              id = uid,
+              uid = uid,
+              fullName =
+                record.fullName.ifBlank {
+                  existingProfile?.fullName ?: user.displayName ?: "WCU Administrator"
+                },
+              email = record.email.ifBlank { user.email.orEmpty() },
+              studentId = "",
+              role = resolvedRole,
+              facultyId = resolvedFacultyId,
+              departmentId = resolvedDepartmentId,
+              yearOfStudy = 1,
+              isActive = true,
+            )
+
+          _sessionState.value =
+            AuthSessionState.AuthenticatedAdmin(
+              profile = adminProfile,
+              emailVerified = user.isEmailVerified,
+              adminRecord = record,
+            )
+          _isBusy.value = false
+          Result.success(record)
+        }
+
+        is UserProfileRepository.AdminAuthorizationResult.Denied -> {
+          val denialMessage =
+            if (authz.denialCode == UserProfileRepository.AdminAuthorizationResult.DenialCode.NOT_FOUND) {
+              val existingProfile = repository.getUserProfile(uid).getOrNull()
+              if (existingProfile != null && existingProfile.isStudentRole) {
+                "Access Denied: Student accounts cannot sign in to the Administrator Portal. Please use Student Portal Sign In."
+              } else {
+                authz.reason
+              }
+            } else {
+              authz.reason
+            }
+          denyUnauthorizedSession(denialMessage, clearGoogleCredential = false)
+          Result.failure(SecurityException(denialMessage))
+        }
+      }
+    } catch (e: Exception) {
+      if (_sessionState.value !is AuthSessionState.AuthenticatedAdmin) {
+        runCatching { auth.signOut() }
+        _sessionState.value = AuthSessionState.Unauthenticated
+      }
+      _isBusy.value = false
+      val friendlyError = formatAdminEmailAuthError(e)
+      _feedbackBanner.value = true to friendlyError
+      Result.failure(e)
+    } finally {
+      suppressAuthStateListener = false
+    }
+  }
+
+  private fun formatAdminEmailAuthError(error: Exception): String {
+    val authException = error as? FirebaseAuthException
+    return when (authException?.errorCode) {
+      "ERROR_OPERATION_NOT_ALLOWED" ->
+        "Email/Password sign-in is disabled in Firebase Console. Enable Authentication → Sign-in method → Email/Password."
+      "ERROR_INVALID_CREDENTIAL", "ERROR_WRONG_PASSWORD", "ERROR_USER_NOT_FOUND" ->
+        "Incorrect administrator email or password. Please verify your credentials and try again."
+      "ERROR_INVALID_EMAIL" ->
+        "The email address format is invalid. Please enter a valid administrator email."
+      "ERROR_USER_DISABLED" ->
+        "This Firebase administrator account has been disabled."
+      "ERROR_TOO_MANY_REQUESTS" ->
+        "Too many failed sign-in attempts. Please wait a few minutes or reset your password."
+      else -> error.localizedMessage ?: "Administrator authentication failed. Please try again."
+    }
+  }
+
   private fun formatEmailAuthError(error: Exception, fallback: String): String {
     val authException = error as? FirebaseAuthException
     return when (authException?.errorCode) {
@@ -736,27 +897,50 @@ class AuthViewModel(
     }
   }
 
-  fun sendPasswordResetEmail(email: String) {
+  fun sendPasswordResetEmail(
+    email: String,
+    forRole: String = UserProfile.ROLE_STUDENT,
+  ) {
+    viewModelScope.launch {
+      requestPasswordReset(email = email, forRole = forRole)
+    }
+  }
+
+  suspend fun requestPasswordReset(
+    email: String,
+    forRole: String = UserProfile.ROLE_STUDENT,
+  ): Result<Unit> {
     val trimmed = email.trim().lowercase()
-    if (!UserProfile.isWcuUniversityEmail(trimmed)) {
-      _feedbackBanner.value =
-        true to "Please enter a registered Wachemo University student email ending in @wcu.edu.et."
-      return
+    val isAdminPortal =
+      forRole == UserProfile.ROLE_ADMIN ||
+        forRole == UserProfile.ROLE_SUPER_ADMIN ||
+        forRole == UserProfile.ROLE_DEPARTMENT_ADMIN
+
+    if (isAdminPortal) {
+      if (!isValidEmailAddress(trimmed)) {
+        val msg = "Please enter a valid registered administrator email address."
+        _feedbackBanner.value = true to msg
+        return Result.failure(IllegalArgumentException(msg))
+      }
+    } else if (!UserProfile.isWcuUniversityEmail(trimmed)) {
+      val msg = "Please enter a registered Wachemo University student email ending in @wcu.edu.et."
+      _feedbackBanner.value = true to msg
+      return Result.failure(IllegalArgumentException(msg))
     }
 
-    viewModelScope.launch {
-      _isBusy.value = true
-      _feedbackBanner.value = null
-      try {
-        auth.sendPasswordResetEmail(trimmed).await()
-        _isBusy.value = false
-        _feedbackBanner.value =
-          false to "Password reset instructions sent to $trimmed via Firebase Authentication."
-      } catch (e: Exception) {
-        _isBusy.value = false
-        _feedbackBanner.value =
-          true to (e.localizedMessage ?: "Failed to send password reset email.")
-      }
+    _isBusy.value = true
+    _feedbackBanner.value = null
+    return try {
+      auth.sendPasswordResetEmail(trimmed).await()
+      _isBusy.value = false
+      _feedbackBanner.value =
+        false to "Password reset instructions sent to $trimmed via Firebase Authentication."
+      Result.success(Unit)
+    } catch (e: Exception) {
+      _isBusy.value = false
+      val errorMsg = e.localizedMessage ?: "Failed to send password reset email."
+      _feedbackBanner.value = true to errorMsg
+      Result.failure(e)
     }
   }
 
@@ -783,6 +967,10 @@ class AuthViewModel(
   }
 
   companion object {
+    private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
+
+    fun isValidEmailAddress(email: String): Boolean = EMAIL_REGEX.matches(email.trim())
+
     val Factory = viewModelFactory {
       initializer {
         val app =

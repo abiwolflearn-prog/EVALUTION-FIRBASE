@@ -219,20 +219,6 @@ fun WcuPhase2AppRoot(
     }
   }
 
-  LaunchedEffect(Unit) {
-    if (Firebase.auth.currentUser == null) {
-      GoogleCredentialAuthHelper.attemptAutoSignIn(
-        context = context,
-        credentialManager = credentialManager,
-        onAuthSuccess = { user ->
-          authViewModel.resolveAuthenticatedUserSession(user)
-        },
-        onUnauthenticated = {},
-        scope = coroutineScope,
-      )
-    }
-  }
-
   when (val state = sessionState) {
     AuthSessionState.Loading -> {
       WcuSplashScreen()
@@ -330,17 +316,7 @@ fun WcuPhase2AppRoot(
         isBusy = isBusy,
         feedbackBanner = feedbackBanner,
         onClearBanner = authViewModel::clearBanner,
-        onGoogleSignIn = { targetRole ->
-          GoogleCredentialAuthHelper.onGoogleSignInClicked(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = { user ->
-              authViewModel.resolveAuthenticatedUserSession(user, targetRole)
-            },
-            onAuthError = authViewModel::setErrorBanner,
-            scope = coroutineScope,
-          )
-        },
+        onAdminEmailLogin = authViewModel::loginAdminWithEmailAndPassword,
         onStudentEmailLogin = authViewModel::loginStudentWithEmailAndPassword,
         onStudentEmailRegister = authViewModel::registerStudentWithEmailAndPassword,
         onCompleteRegistration = authViewModel::completeStudentRegistration,
@@ -360,17 +336,7 @@ fun WcuPhase2AppRoot(
         isBusy = isBusy,
         feedbackBanner = feedbackBanner,
         onClearBanner = authViewModel::clearBanner,
-        onGoogleSignIn = { targetRole ->
-          GoogleCredentialAuthHelper.onGoogleSignInClicked(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = { user ->
-              authViewModel.resolveAuthenticatedUserSession(user, targetRole)
-            },
-            onAuthError = authViewModel::setErrorBanner,
-            scope = coroutineScope,
-          )
-        },
+        onAdminEmailLogin = authViewModel::loginAdminWithEmailAndPassword,
         onStudentEmailLogin = authViewModel::loginStudentWithEmailAndPassword,
         onStudentEmailRegister = authViewModel::registerStudentWithEmailAndPassword,
         onCompleteRegistration = authViewModel::completeStudentRegistration,
@@ -612,11 +578,11 @@ fun WcuUnauthenticatedShell(
   isBusy: Boolean,
   feedbackBanner: Pair<Boolean, String>?,
   onClearBanner: () -> Unit,
-  onGoogleSignIn: (String) -> Unit,
+  onAdminEmailLogin: (String, String) -> Unit = { _, _ -> },
   onStudentEmailLogin: (String, String) -> Unit = { _, _ -> },
   onStudentEmailRegister: (String, String, String, String, String, String, String, Int, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
   onCompleteRegistration: (String, String, String, String, String, Int, String, String) -> Unit,
-  onSendPasswordReset: (String) -> Unit,
+  onSendPasswordReset: (String, String) -> Unit,
 ) {
   var currentScreen by rememberSaveable(initialScreen) { mutableStateOf(initialScreen) }
   var loginRole by rememberSaveable { mutableStateOf(UserProfile.ROLE_STUDENT) }
@@ -661,7 +627,7 @@ fun WcuUnauthenticatedShell(
             Text(
               text = when (currentScreen) {
                 Phase1Screen.WELCOME -> "Firebase Auth & Cloud Firestore Connected"
-                Phase1Screen.LOGIN -> "Google Sign-In & Role Verification"
+                Phase1Screen.LOGIN -> "Email/Password & Role Verification"
                 Phase1Screen.REGISTER -> "Creates Verified /users/{uid} Profile"
                 Phase1Screen.FORGOT_PASSWORD -> "Firebase Password Recovery"
                 Phase1Screen.ARCHITECTURE -> "Zero-Trust Firestore Security Rules"
@@ -737,9 +703,12 @@ fun WcuUnauthenticatedShell(
           feedbackBanner = feedbackBanner,
           onClearBanner = onClearBanner,
           onRoleChange = { loginRole = it },
-          onGoogleSignIn = { onGoogleSignIn(loginRole) },
+          onAdminEmailLogin = onAdminEmailLogin,
           onStudentEmailLogin = onStudentEmailLogin,
-          onForgotPassword = { currentScreen = Phase1Screen.FORGOT_PASSWORD },
+          onForgotPassword = {
+            onClearBanner()
+            currentScreen = Phase1Screen.FORGOT_PASSWORD
+          },
           onGoToRegister = { currentScreen = Phase1Screen.REGISTER },
         )
 
@@ -757,10 +726,15 @@ fun WcuUnauthenticatedShell(
         )
 
         Phase1Screen.FORGOT_PASSWORD -> ForgotPasswordPreviewScreen(
+          selectedRole = loginRole,
           isBusy = isBusy,
           feedbackBanner = feedbackBanner,
-          onSendPasswordReset = onSendPasswordReset,
-          onBackToLogin = { currentScreen = Phase1Screen.LOGIN },
+          onClearBanner = onClearBanner,
+          onSendPasswordReset = { email -> onSendPasswordReset(email, loginRole) },
+          onBackToLogin = {
+            onClearBanner()
+            currentScreen = Phase1Screen.LOGIN
+          },
         )
 
         Phase1Screen.ARCHITECTURE -> Phase2ArchitectureScreen()
@@ -1404,7 +1378,7 @@ fun LoginPreviewScreen(
   feedbackBanner: Pair<Boolean, String>?,
   onClearBanner: () -> Unit,
   onRoleChange: (String) -> Unit,
-  onGoogleSignIn: () -> Unit,
+  onAdminEmailLogin: (String, String) -> Unit = { _, _ -> },
   onStudentEmailLogin: (String, String) -> Unit = { _, _ -> },
   onForgotPassword: () -> Unit,
   onGoToRegister: () -> Unit,
@@ -1412,6 +1386,12 @@ fun LoginPreviewScreen(
   var studentEmail by rememberSaveable { mutableStateOf("") }
   var studentPassword by rememberSaveable { mutableStateOf("") }
   var passwordVisible by rememberSaveable { mutableStateOf(false) }
+
+  var adminEmail by rememberSaveable { mutableStateOf("") }
+  var adminPassword by rememberSaveable { mutableStateOf("") }
+  var adminPasswordVisible by rememberSaveable { mutableStateOf(false) }
+  var adminEmailError by rememberSaveable { mutableStateOf<String?>(null) }
+  var adminPasswordError by rememberSaveable { mutableStateOf<String?>(null) }
 
   LazyColumn(
     modifier = Modifier
@@ -1430,7 +1410,7 @@ fun LoginPreviewScreen(
           "Student Portal Sign In"
         },
         subtitle = if (selectedRole == UserProfile.ROLE_ADMIN) {
-          "Authenticate via Firebase Auth & Google Credential Manager"
+          stringResource(R.string.admin_login_subtitle)
         } else {
           "Sign in with your Wachemo University Email (@wcu.edu.et) & Password"
         },
@@ -1486,7 +1466,7 @@ fun LoginPreviewScreen(
               tint = MaterialTheme.colorScheme.onSecondaryContainer,
             )
             Text(
-              text = "Restricted Access: Administrator accounts are verified against Firestore /admins/{uid} and verified admin tokens. Unauthorized accounts are automatically denied.",
+              text = stringResource(R.string.admin_restricted_notice),
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
@@ -1516,18 +1496,89 @@ fun LoginPreviewScreen(
         ) {
           if (selectedRole == UserProfile.ROLE_ADMIN) {
             Text(
-              text = "Sign in with your authorized Wachemo University Administrator Google Account",
+              text = stringResource(R.string.admin_login_form_title),
               style = MaterialTheme.typography.titleSmall,
               fontWeight = FontWeight.SemiBold,
             )
 
+            OutlinedTextField(
+              value = adminEmail,
+              onValueChange = {
+                adminEmail = it
+                if (adminEmailError != null) adminEmailError = null
+              },
+              label = { Text(stringResource(R.string.admin_email_label)) },
+              placeholder = { Text(stringResource(R.string.admin_email_placeholder)) },
+              singleLine = true,
+              isError = adminEmailError != null,
+              supportingText = adminEmailError?.let { err -> { Text(err) } },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("admin_login_email_input"),
+            )
+
+            OutlinedTextField(
+              value = adminPassword,
+              onValueChange = {
+                adminPassword = it
+                if (adminPasswordError != null) adminPasswordError = null
+              },
+              label = { Text(stringResource(R.string.admin_password_label)) },
+              singleLine = true,
+              isError = adminPasswordError != null,
+              supportingText = adminPasswordError?.let { err -> { Text(err) } },
+              visualTransformation = if (adminPasswordVisible) {
+                VisualTransformation.None
+              } else {
+                PasswordVisualTransformation()
+              },
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              trailingIcon = {
+                IconButton(
+                  onClick = { adminPasswordVisible = !adminPasswordVisible },
+                  modifier = Modifier.testTag("admin_login_password_visibility_toggle"),
+                ) {
+                  Icon(
+                    imageVector = if (adminPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    contentDescription = if (adminPasswordVisible) {
+                      stringResource(R.string.hide_password)
+                    } else {
+                      stringResource(R.string.show_password)
+                    },
+                  )
+                }
+              },
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("admin_login_password_input"),
+            )
+
             Button(
-              onClick = onGoogleSignIn,
+              onClick = {
+                val trimmedEmail = adminEmail.trim()
+                val emailErr =
+                  when {
+                    trimmedEmail.isBlank() -> "Administrator email is required."
+                    !AuthViewModel.isValidEmailAddress(trimmedEmail) ->
+                      "Enter a valid email address (e.g., name@wcu.edu.et)."
+                    else -> null
+                  }
+                val passErr =
+                  if (adminPassword.isBlank()) "Password is required." else null
+
+                adminEmailError = emailErr
+                adminPasswordError = passErr
+
+                if (emailErr == null && passErr == null) {
+                  onAdminEmailLogin(trimmedEmail, adminPassword)
+                }
+              },
               enabled = !isBusy,
               modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp)
-                .testTag("google_sign_in_button"),
+                .testTag("admin_email_login_button"),
               shape = RoundedCornerShape(12.dp),
             ) {
               if (isBusy) {
@@ -1537,9 +1588,21 @@ fun LoginPreviewScreen(
                   strokeWidth = 2.dp,
                 )
               } else {
-                Icon(Icons.Default.AccountCircle, contentDescription = null)
+                Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Sign in with Google (Verify Admin)")
+                Text(stringResource(R.string.admin_sign_in_button))
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.End,
+            ) {
+              TextButton(
+                onClick = onForgotPassword,
+                modifier = Modifier.testTag("admin_login_forgot_password_link"),
+              ) {
+                Text(stringResource(R.string.forgot_password))
               }
             }
           } else {
@@ -2015,11 +2078,14 @@ fun RegisterPreviewScreen(
 
 @Composable
 fun ForgotPasswordPreviewScreen(
+  selectedRole: String = UserProfile.ROLE_STUDENT,
   isBusy: Boolean,
   feedbackBanner: Pair<Boolean, String>?,
+  onClearBanner: () -> Unit = {},
   onSendPasswordReset: (String) -> Unit,
   onBackToLogin: () -> Unit,
 ) {
+  val isAdminPortal = selectedRole == UserProfile.ROLE_ADMIN
   var email by rememberSaveable { mutableStateOf("") }
 
   LazyColumn(
@@ -2033,7 +2099,7 @@ fun ForgotPasswordPreviewScreen(
 
     item {
       WcuUniversityBanner(
-        title = "Password Recovery",
+        title = if (isAdminPortal) "Administrator Password Recovery" else "Password Recovery",
         subtitle = "Send a Firebase Authentication password reset email",
       )
     }
@@ -2043,7 +2109,7 @@ fun ForgotPasswordPreviewScreen(
         FeedbackBannerCard(
           isError = feedbackBanner.first,
           message = feedbackBanner.second,
-          onDismiss = {},
+          onDismiss = onClearBanner,
         )
       }
     }
@@ -2060,9 +2126,26 @@ fun ForgotPasswordPreviewScreen(
           OutlinedTextField(
             value = email,
             onValueChange = { email = it },
-            label = { Text("Registered Email Address") },
-            placeholder = { Text("student.name@wcu.edu.et") },
+            label = {
+              Text(
+                if (isAdminPortal) {
+                  "Registered Administrator Email"
+                } else {
+                  "Registered Email Address"
+                },
+              )
+            },
+            placeholder = {
+              Text(
+                if (isAdminPortal) {
+                  stringResource(R.string.admin_email_placeholder)
+                } else {
+                  "student.name@wcu.edu.et"
+                },
+              )
+            },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
             modifier = Modifier
               .fillMaxWidth()
               .testTag("forgot_password_email_input"),
@@ -2077,7 +2160,15 @@ fun ForgotPasswordPreviewScreen(
               .testTag("forgot_password_submit_button"),
             shape = RoundedCornerShape(12.dp),
           ) {
-            Text("Send Password Reset Link")
+            if (isBusy) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(22.dp),
+                color = MaterialTheme.colorScheme.onPrimary,
+                strokeWidth = 2.dp,
+              )
+            } else {
+              Text("Send Password Reset Link")
+            }
           }
         }
       }
