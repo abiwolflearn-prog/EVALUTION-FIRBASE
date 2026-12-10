@@ -469,8 +469,15 @@ fun SuperAdminDashboardScreen(
                   SuperAdminManageAdminsSection(
                     summary = summary,
                     isMutating = isMutating,
-                    onCreateDepartmentAdmin = { uid, name, email, facId, deptId ->
-                      viewModel.createDepartmentAdmin(uid, name, email, facId, deptId, profile)
+                    onCreateDepartmentAdmin = { name, email, facId, deptId, onCreated ->
+                      viewModel.createDepartmentAdmin(
+                        fullName = name,
+                        email = email,
+                        facultyId = facId,
+                        departmentId = deptId,
+                        adminProfile = profile,
+                        onSuccess = onCreated,
+                      )
                     },
                     onToggleAdminStatus = { target -> pendingStatusToggleAdmin = target },
                     onReassignAdmin = { target -> pendingReassignAdmin = target },
@@ -1366,7 +1373,7 @@ private fun AuditLogSectionCard(summary: SuperAdminDashboardSummary) {
 private fun SuperAdminManageAdminsSection(
   summary: SuperAdminDashboardSummary,
   isMutating: Boolean,
-  onCreateDepartmentAdmin: (String, String, String, String, String) -> Unit,
+  onCreateDepartmentAdmin: (String, String, String, String, () -> Unit) -> Unit,
   onToggleAdminStatus: (AdminAccountRecord) -> Unit,
   onReassignAdmin: (AdminAccountRecord) -> Unit,
 ) {
@@ -1409,7 +1416,6 @@ private fun SuperAdminManageAdminsSection(
       )
     }
 
-  var adminUidInput by rememberSaveable { mutableStateOf("") }
   var fullNameInput by rememberSaveable { mutableStateOf("") }
   var emailInput by rememberSaveable { mutableStateOf("") }
   var selectedFacultyId by rememberSaveable {
@@ -1428,7 +1434,6 @@ private fun SuperAdminManageAdminsSection(
   var searchQuery by rememberSaveable { mutableStateOf("") }
   var statusFilter by rememberSaveable { mutableStateOf("ALL") }
 
-  val isDemoSession = WcuDemoDataProvider.isDemoUid(summary.adminProfile.uid)
   val facultiesById = remember(summary.faculties) { summary.faculties.associateBy { it.id } }
   val departmentsById = remember(summary.departments) { summary.departments.associateBy { it.id } }
 
@@ -1459,7 +1464,7 @@ private fun SuperAdminManageAdminsSection(
           )
         }
         Text(
-          text = "Authorizes an existing Google-authenticated Firebase user at /admins/{uid} as a DEPARTMENT_ADMIN scoped to a single Faculty and Department without replacing your Super Admin session.",
+          text = "Creates or links the administrator's Firebase Authentication account securely on the backend and assigns them as a DEPARTMENT_ADMIN for the selected Faculty and Department.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1477,35 +1482,11 @@ private fun SuperAdminManageAdminsSection(
         OutlinedTextField(
           value = emailInput,
           onValueChange = { emailInput = it },
-          label = { Text("Google Account Email Address") },
+          label = { Text("Administrator Email Address") },
           singleLine = true,
           modifier = Modifier
             .fillMaxWidth()
             .testTag("create_admin_email_input"),
-        )
-
-        OutlinedTextField(
-          value = adminUidInput,
-          onValueChange = { adminUidInput = it },
-          label = {
-            Text(
-              if (isDemoSession) "Firebase Auth UID (optional in Debug Demo)"
-              else "Firebase Auth UID (Required)"
-            )
-          },
-          supportingText = {
-            Text(
-              if (isDemoSession) {
-                "Debug demo mode only: leave blank to generate a demo UID."
-              } else {
-                "Copy the user's real Firebase Auth UID from Firebase Console → Authentication (or the Access Denied banner after their first Google Sign-In attempt)."
-              }
-            )
-          },
-          singleLine = true,
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("create_admin_uid_input"),
         )
 
         // Faculty Selection Dropdown
@@ -1584,26 +1565,29 @@ private fun SuperAdminManageAdminsSection(
           }
         }
 
+        val emailTrimmed = emailInput.trim()
+        val isEmailValid =
+          emailTrimmed.isNotEmpty() &&
+            emailTrimmed.matches(Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"))
+
         val canSubmitAdmin =
           !isMutating &&
             fullNameInput.trim().length >= 2 &&
-            emailInput.contains("@") &&
+            isEmailValid &&
             selectedFacultyId.isNotBlank() &&
-            selectedDepartmentId.isNotBlank() &&
-            (isDemoSession || adminUidInput.trim().length >= 6)
+            selectedDepartmentId.isNotBlank()
 
         Button(
           onClick = {
             onCreateDepartmentAdmin(
-              adminUidInput,
               fullNameInput,
               emailInput,
               selectedFacultyId,
               selectedDepartmentId,
-            )
-            adminUidInput = ""
-            fullNameInput = ""
-            emailInput = ""
+            ) {
+              fullNameInput = ""
+              emailInput = ""
+            }
           },
           enabled = canSubmitAdmin,
           modifier = Modifier
@@ -1611,7 +1595,7 @@ private fun SuperAdminManageAdminsSection(
             .height(48.dp)
             .testTag("submit_create_department_admin_button"),
         ) {
-          Text(if (isMutating) "Authorizing..." else "Authorize Department Admin")
+          Text(if (isMutating) "Creating..." else "Create Department Admin")
         }
       }
     }

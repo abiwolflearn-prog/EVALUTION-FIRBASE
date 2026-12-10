@@ -149,60 +149,84 @@ class AdminManagementViewModel(
   }
 
   fun createDepartmentAdmin(
-    targetUid: String,
     fullName: String,
     email: String,
     facultyId: String,
     departmentId: String,
     adminProfile: UserProfile,
+    onSuccess: () -> Unit = {},
   ) {
     viewModelScope.launch {
+      val cleanName = fullName.trim()
+      val normalizedEmail = email.trim().lowercase()
+      val cleanFacultyId = facultyId.trim()
+      val cleanDepartmentId = departmentId.trim()
+
+      if (cleanName.length < 2) {
+        _actionBanner.value = true to "Please enter the administrator's full name (at least 2 characters)."
+        return@launch
+      }
+      if (!normalizedEmail.matches(Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"))) {
+        _actionBanner.value = true to "Please enter a valid administrator email address."
+        return@launch
+      }
+      if (cleanFacultyId.isBlank() || cleanDepartmentId.isBlank()) {
+        _actionBanner.value = true to "Please select both an assigned Faculty and Department."
+        return@launch
+      }
+
       if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
-        val newUid =
-          targetUid.trim().ifBlank { "demo_dept_admin_${UUID.randomUUID().toString().take(6)}" }
+        if (demoAdmins.any { it.email.equals(normalizedEmail, ignoreCase = true) }) {
+          _actionBanner.value =
+            true to "An administrator account already exists for $normalizedEmail."
+          return@launch
+        }
+        val newUid = "demo_dept_admin_${UUID.randomUUID().toString().take(6)}"
         val newRecord =
           AdminAccountRecord(
             uid = newUid,
-            fullName = fullName.trim(),
-            email = email.trim().lowercase(),
+            fullName = cleanName,
+            email = normalizedEmail,
             role = UserProfile.ROLE_DEPARTMENT_ADMIN,
-            facultyId = facultyId,
-            departmentId = departmentId,
+            facultyId = cleanFacultyId,
+            departmentId = cleanDepartmentId,
             isActive = true,
             createdBy = adminProfile.uid,
           )
         demoAdmins = demoAdmins + newRecord
         _actionBanner.value =
-          false to "Demo Department Admin (${newRecord.email}) created and assigned to $departmentId."
+          false to "Demo Department Admin (${newRecord.email}) created and assigned to $cleanDepartmentId."
+        onSuccess()
         loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
-      if (targetUid.trim().length < 6) {
-        _actionBanner.value =
-          true to "Please enter the administrator's real Firebase Auth UID (from Google Sign-In or Firebase Console)."
         return@launch
       }
 
       _isMutating.value = true
       _actionBanner.value = null
-      repository.createDepartmentAdminAccount(
-        targetUid = targetUid,
-        fullName = fullName,
-        email = email,
-        facultyId = facultyId,
-        departmentId = departmentId,
+      repository.provisionDepartmentAdmin(
+        fullName = cleanName,
+        email = normalizedEmail,
+        facultyId = cleanFacultyId,
+        departmentId = cleanDepartmentId,
       )
-        .onSuccess { created ->
+        .onSuccess { result ->
           _isMutating.value = false
+          val created = result.record
           _actionBanner.value =
-            false to "Department Admin (${created.email}) authorized and assigned to ${created.departmentId}."
+            if (result.authAccountCreated) {
+              false to
+                "Department Admin (${created.email}) created and assigned to ${created.departmentId}. They can use Forgot Password on Admin Login to set their password."
+            } else {
+              false to
+                "Existing Firebase account (${created.email}) linked as Department Admin and assigned to ${created.departmentId}."
+            }
+          onSuccess()
           loadSuperAdminDashboard(adminProfile)
         }
         .onFailure { error ->
           _isMutating.value = false
           _actionBanner.value =
-            true to (error.localizedMessage ?: "Failed to authorize Department Admin account.")
+            true to (error.localizedMessage ?: "Failed to create Department Admin account.")
         }
     }
   }

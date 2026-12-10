@@ -20,6 +20,9 @@ import com.example.data.model.TeacherEvaluationReportRow
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuAcademicCatalogFallback
 import com.example.data.model.WcuEvaluationRubricCategories
+import com.example.data.remote.DepartmentAdminProvisioningGateway
+import com.example.data.remote.DepartmentAdminProvisioningResult
+import com.example.data.remote.FirebaseFunctionsDepartmentAdminProvisioningGateway
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
@@ -39,6 +42,8 @@ import kotlinx.coroutines.tasks.await
 class AdminManagementRepository(
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
+  private val provisioningGateway: DepartmentAdminProvisioningGateway =
+    FirebaseFunctionsDepartmentAdminProvisioningGateway(),
 ) {
   constructor(context: Context) : this(
     FirebaseFirestore.getInstance(
@@ -210,6 +215,46 @@ class AdminManagementRepository(
       handleFirestoreError(e, OperationType.CREATE, docRef.path)
       throw e
     }
+  }
+
+  /**
+   * Provisions a Department Admin via the privileged Firebase Admin SDK backend function
+   * (`provisionDepartmentAdmin`) without requiring manual Firebase Auth UID entry.
+   *
+   * SECURITY INVARIANT:
+   * - Verifies the caller is an active `super_admin` on the client (defense-in-depth) AND
+   *   authoritatively on the backend via Firebase Admin SDK before any Auth/Firestore write.
+   * - Firebase Authentication account creation/lookup and `/admins/{uid}` linking happen
+   *   exclusively on the backend; the active Super Admin's client session is never replaced.
+   */
+  suspend fun provisionDepartmentAdmin(
+    fullName: String,
+    email: String,
+    facultyId: String,
+    departmentId: String,
+  ): Result<DepartmentAdminProvisioningResult> = runCatching {
+    requireActiveSuperAdminCaller()
+
+    val cleanFullName = fullName.trim()
+    val normalizedEmail = email.trim().lowercase()
+    val cleanFacultyId = facultyId.trim()
+    val cleanDepartmentId = departmentId.trim()
+
+    require(cleanFullName.length in 2..120) {
+      "Administrator full name must be between 2 and 120 characters."
+    }
+    require(normalizedEmail.length <= 160 && ADMIN_EMAIL_REGEX.matches(normalizedEmail)) {
+      "A valid administrator email address is required."
+    }
+    require(cleanFacultyId.isNotBlank()) { "Faculty assignment is required." }
+    require(cleanDepartmentId.isNotBlank()) { "Department assignment is required." }
+
+    provisioningGateway.provisionDepartmentAdmin(
+      fullName = cleanFullName,
+      email = normalizedEmail,
+      facultyId = cleanFacultyId,
+      departmentId = cleanDepartmentId,
+    )
   }
 
   /**
@@ -1721,6 +1766,8 @@ class AdminManagementRepository(
         departmentComparisonRows = deptComparisons,
       )
     }
+
+    private val ADMIN_EMAIL_REGEX = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
   }
 }
 
