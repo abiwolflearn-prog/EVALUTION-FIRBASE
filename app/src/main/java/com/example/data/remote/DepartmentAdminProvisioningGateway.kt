@@ -2,8 +2,13 @@ package com.example.data.remote
 
 import com.example.data.model.AdminAccountRecord
 import com.example.data.model.UserProfile
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.userProfileChangeRequest
 import com.google.firebase.functions.FirebaseFunctions
 import com.google.firebase.functions.FirebaseFunctionsException
+import java.security.SecureRandom
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.tasks.await
 
@@ -11,6 +16,15 @@ data class DepartmentAdminProvisioningResult(
   val record: AdminAccountRecord,
   val authAccountCreated: Boolean,
 )
+
+/**
+ * Thrown when the `provisionDepartmentAdmin` Cloud Function is not deployed or unreachable
+ * (for example, on a Spark-plan Firebase project where Cloud Functions cannot be deployed).
+ */
+class BackendFunctionUnavailableException(
+  message: String,
+  cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 interface DepartmentAdminProvisioningGateway {
   suspend fun provisionDepartmentAdmin(
@@ -21,10 +35,138 @@ interface DepartmentAdminProvisioningGateway {
   ): DepartmentAdminProvisioningResult
 }
 
+sealed interface SecondaryAuthProvisionOutcome {
+  data class Created(
+    val uid: String,
+    val rollbackDelete: suspend () -> Unit,
+    val sendPasswordResetAndSignOut: suspend () -> Unit,
+  ) : SecondaryAuthProvisionOutcome
+
+  data object EmailAlreadyInUse : SecondaryAuthProvisionOutcome
+}
+
+interface SecondaryAuthAccountCreator {
+  suspend fun createAuthAccountWithoutReplacingSession(
+    email: String,
+    displayName: String,
+  ): SecondaryAuthProvisionOutcome
+}
+
+/**
+ * Creates a Firebase Authentication Email/Password account using an isolated secondary
+ * [FirebaseApp] instance so the active Super Admin's primary [FirebaseAuth] session is NEVER
+ * signed out or replaced. Works on the Firebase Spark ($0/month) plan without Cloud Functions.
+ */
+class SecondaryFirebaseAuthAccountCreator(
+  private val secondaryAuthProvider: () -> FirebaseAuth = { getOrCreateSecondaryAuth() },
+) : SecondaryAuthAccountCreator {
+
+  override suspend fun createAuthAccountWithoutReplacingSession(
+    email: String,
+    displayName: String,
+  ): SecondaryAuthProvisionOutcome {
+    val normalizedEmail = email.trim().lowercase()
+    val cleanDisplayName = displayName.trim()
+    val secondaryAuth = secondaryAuthProvider()
+    val tempPassword = generateSecureTemporaryPassword()
+
+    val authResult =
+      try {
+        secondaryAuth.createUserWithEmailAndPassword(normalizedEmail, tempPassword).await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: FirebaseAuthUserCollisionException) {
+        secondaryAuth.signOut()
+        return SecondaryAuthProvisionOutcome.EmailAlreadyInUse
+      }
+
+    val createdUser =
+      authResult.user
+        ?: run {
+          secondaryAuth.signOut()
+          throw IllegalStateException(
+            "Firebase Authentication did not return a user record for $normalizedEmail."
+          )
+        }
+
+    // Set display name best-effort without failing provisioning if profile update throws
+    runCatching {
+      val profileUpdates = userProfileChangeRequest { this.displayName = cleanDisplayName }
+      createdUser.updateProfile(profileUpdates).await()
+    }
+
+    return SecondaryAuthProvisionOutcome.Created(
+      uid = createdUser.uid,
+      rollbackDelete = {
+        try {
+          createdUser.delete().await()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          // Best-effort cleanup if rollback fails
+        } finally {
+          secondaryAuth.signOut()
+        }
+      },
+      sendPasswordResetAndSignOut = {
+        try {
+          secondaryAuth.sendPasswordResetEmail(normalizedEmail).await()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          // Admin can still trigger Forgot Password from the Admin Login screen
+        } finally {
+          secondaryAuth.signOut()
+        }
+      },
+    )
+  }
+
+  companion object {
+    const val SECONDARY_APP_NAME = "wcu_admin_provisioner"
+    private val secureRandom = SecureRandom()
+    private const val UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    private const val LOWER = "abcdefghijkmnopqrstuvwxyz"
+    private const val DIGITS = "23456789"
+    private const val SYMBOLS = "!@#$%^&*-_=+"
+    private const val ALL_CHARS = UPPER + LOWER + DIGITS + SYMBOLS
+
+    fun getOrCreateSecondaryAuth(primaryApp: FirebaseApp = FirebaseApp.getInstance()): FirebaseAuth {
+      synchronized(this) {
+        val appContext = primaryApp.applicationContext
+        val existing =
+          FirebaseApp.getApps(appContext).firstOrNull { it.name == SECONDARY_APP_NAME }
+        val secondaryApp =
+          existing ?: FirebaseApp.initializeApp(appContext, primaryApp.options, SECONDARY_APP_NAME)
+        return FirebaseAuth.getInstance(secondaryApp)
+      }
+    }
+
+    private fun generateSecureTemporaryPassword(): String {
+      val chars = CharArray(24)
+      chars[0] = UPPER[secureRandom.nextInt(UPPER.length)]
+      chars[1] = LOWER[secureRandom.nextInt(LOWER.length)]
+      chars[2] = DIGITS[secureRandom.nextInt(DIGITS.length)]
+      chars[3] = SYMBOLS[secureRandom.nextInt(SYMBOLS.length)]
+      for (i in 4 until chars.size) {
+        chars[i] = ALL_CHARS[secureRandom.nextInt(ALL_CHARS.length)]
+      }
+      // Fisher-Yates shuffle with SecureRandom
+      for (i in chars.lastIndex downTo 1) {
+        val j = secureRandom.nextInt(i + 1)
+        val tmp = chars[i]
+        chars[i] = chars[j]
+        chars[j] = tmp
+      }
+      return String(chars)
+    }
+  }
+}
+
 /**
  * Invokes the privileged `provisionDepartmentAdmin` Firebase Cloud Function (Admin SDK)
- * so Firebase Authentication accounts are created/resolved and linked to `/admins/{uid}`
- * strictly on the backend without manual UID entry or client-side Admin privileges.
+ * when deployed on a Blaze project. Throws [BackendFunctionUnavailableException] if the
+ * callable function is not deployed so the repository can fall back cleanly on Spark.
  */
 class FirebaseFunctionsDepartmentAdminProvisioningGateway(
   private val functionsProvider: () -> FirebaseFunctions = { FirebaseFunctions.getInstance() },
@@ -60,9 +202,9 @@ class FirebaseFunctionsDepartmentAdminProvisioningGateway(
       } catch (e: FirebaseFunctionsException) {
         throw mapFunctionsException(e)
       } catch (e: Exception) {
-        throw IllegalStateException(
+        throw BackendFunctionUnavailableException(
           e.localizedMessage
-            ?: "Unable to reach the administrator provisioning backend. Please verify network connectivity and backend deployment.",
+            ?: "Unable to reach the administrator provisioning Cloud Function.",
           e,
         )
       }
@@ -138,9 +280,10 @@ class FirebaseFunctionsDepartmentAdminProvisioningGateway(
           e,
         )
       FirebaseFunctionsException.Code.NOT_FOUND,
-      FirebaseFunctionsException.Code.UNAVAILABLE ->
-        IllegalStateException(
-          "Administrator provisioning backend service (provisionDepartmentAdmin) is unavailable or not yet deployed. Ensure Cloud Functions are deployed on a Blaze-enabled Firebase project and try again.",
+      FirebaseFunctionsException.Code.UNAVAILABLE,
+      FirebaseFunctionsException.Code.UNIMPLEMENTED ->
+        BackendFunctionUnavailableException(
+          "Administrator provisioning Cloud Function (provisionDepartmentAdmin) is not deployed.",
           e,
         )
       else ->

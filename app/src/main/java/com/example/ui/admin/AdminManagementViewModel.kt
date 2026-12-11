@@ -215,7 +215,7 @@ class AdminManagementViewModel(
           _actionBanner.value =
             if (result.authAccountCreated) {
               false to
-                "Department Admin (${created.email}) created and assigned to ${created.departmentId}. They can use Forgot Password on Admin Login to set their password."
+                "Department Admin (${created.email}) created and assigned to ${created.departmentId}. A password setup email was sent (they can also use Forgot Password on Admin Login)."
             } else {
               false to
                 "Existing Firebase account (${created.email}) linked as Department Admin and assigned to ${created.departmentId}."

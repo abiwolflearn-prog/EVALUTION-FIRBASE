@@ -3,12 +3,18 @@ package com.example.ui.admin
 import com.example.base.FirestoreEmulatorTestBase
 import com.example.data.model.AdminAccountRecord
 import com.example.data.model.UserProfile
+import com.example.data.remote.BackendFunctionUnavailableException
 import com.example.data.remote.DepartmentAdminProvisioningGateway
 import com.example.data.remote.DepartmentAdminProvisioningResult
+import com.example.data.remote.SecondaryFirebaseAuthAccountCreator
 import com.example.data.repository.AdminManagementRepository
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FieldValue
 import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -282,6 +288,165 @@ class AdminCreationWithoutManualUidTest : FirestoreEmulatorTestBase() {
         }
       assertTrue("Unauthenticated caller must be blocked", anonAttempt.isFailure)
       assertEquals(0, fakeGateway.invocationCount)
+    }
+
+  @Test
+  fun `4 spark fallback creates real auth account via isolated secondary app without replacing super admin session and prevents duplicates`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val facId = "fac_spark_$suffix"
+      val deptId = "dep_spark_$suffix"
+      val newAdminEmail = "spark_chair_$suffix@wcu.edu.et"
+      val existingUserEmail = "existing_user_$suffix@wcu.edu.et"
+
+      // Pre-create an existing Auth + /users profile to verify safe reuse without duplicates
+      val existingUserUid = signInVerifiedTestUser(existingUserEmail)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        firestore
+          .collection("users")
+          .document(existingUserUid)
+          .set(
+            mapOf(
+              "uid" to existingUserUid,
+              "fullName" to "Existing Faculty Member",
+              "email" to existingUserEmail,
+              "studentId" to "WCU/0001/16",
+              "role" to UserProfile.ROLE_STUDENT,
+              "facultyId" to facId,
+              "departmentId" to deptId,
+              "academicYear" to "2026/27",
+              "semester" to "Semester I",
+              "registrationStatus" to UserProfile.STATUS_PENDING,
+              "rejectionReason" to "",
+              "isActive" to true,
+              "createdAt" to FieldValue.serverTimestamp(),
+              "updatedAt" to FieldValue.serverTimestamp(),
+            )
+          )
+          .await()
+      }
+
+      // Sign in as active Super Admin and seed valid faculty/department
+      val superAdminUid = signInVerifiedAdminTestUser("super_spark_$suffix@wcu.edu.et")
+      val seedRepo = AdminManagementRepository(firestore, auth)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        seedRepo.upsertFaculty(facId, "College of Engineering", "CET").getOrThrow()
+        seedRepo.upsertDepartment(deptId, "Software Engineering", facId, "SE").getOrThrow()
+      }
+
+      // Simulate Spark plan: Cloud Function is unavailable / not deployed
+      val sparkUnavailableGateway =
+        FakeBackendProvisioningGateway { _, _, _, _ ->
+          throw BackendFunctionUnavailableException("provisionDepartmentAdmin is not deployed")
+        }
+
+      // Wire real secondary FirebaseApp to the local Firebase Auth Emulator
+      var createdSecondaryApp: FirebaseApp? = null
+      val secondaryCreator =
+        SecondaryFirebaseAuthAccountCreator(
+          secondaryAuthProvider = {
+            val primaryApp = FirebaseApp.getInstance()
+            val appContext = primaryApp.applicationContext
+            val existingApp =
+              FirebaseApp.getApps(appContext).firstOrNull {
+                it.name == SecondaryFirebaseAuthAccountCreator.SECONDARY_APP_NAME
+              }
+            if (existingApp != null) {
+              createdSecondaryApp = existingApp
+              FirebaseAuth.getInstance(existingApp)
+            } else {
+              val createdApp =
+                FirebaseApp.initializeApp(
+                  appContext,
+                  primaryApp.options,
+                  SecondaryFirebaseAuthAccountCreator.SECONDARY_APP_NAME,
+                )
+              createdSecondaryApp = createdApp
+              FirebaseAuth.getInstance(createdApp).apply { useEmulator("127.0.0.1", 9099) }
+            }
+          }
+        )
+
+      try {
+        val repo =
+          AdminManagementRepository(
+            db = firestore,
+            auth = auth,
+            provisioningGateway = sparkUnavailableGateway,
+            secondaryAuthAccountCreator = secondaryCreator,
+          )
+
+        // A. Brand-new Department Admin created on Spark without Cloud Functions or manual UID
+        val createdResult =
+          withTimeout(DEFAULT_TIMEOUT_MS) {
+            repo.provisionDepartmentAdmin(
+              fullName = "Dr. Hana Girma",
+              email = newAdminEmail,
+              facultyId = facId,
+              departmentId = deptId,
+            )
+          }
+        assertTrue(
+          "Spark fallback must succeed without Blaze Cloud Functions: ${createdResult.exceptionOrNull()}",
+          createdResult.isSuccess,
+        )
+        val provisioned = createdResult.getOrThrow()
+        assertTrue("Must report authAccountCreated=true for brand-new email", provisioned.authAccountCreated)
+        assertTrue("Must receive a real non-blank Firebase Auth UID", provisioned.record.uid.length >= 6)
+        assertEquals(newAdminEmail, provisioned.record.email)
+        assertEquals(UserProfile.ROLE_DEPARTMENT_ADMIN, provisioned.record.role)
+        assertEquals(superAdminUid, provisioned.record.createdBy)
+
+        // CRITICAL: Primary Super Admin session must remain intact
+        assertEquals(
+          "Super Admin must remain signed in on primary FirebaseAuth",
+          superAdminUid,
+          auth.currentUser?.uid,
+        )
+
+        // Verify /admins/{uid} document actually exists in Firestore with the generated UID
+        val persistedSnap =
+          withTimeout(DEFAULT_TIMEOUT_MS) {
+            firestore.collection("admins").document(provisioned.record.uid).get().await()
+          }
+        assertTrue("Persisted /admins/{uid} document must exist", persistedSnap.exists())
+        assertEquals(provisioned.record.uid, persistedSnap.getString("uid"))
+        assertEquals(UserProfile.ROLE_DEPARTMENT_ADMIN, persistedSnap.getString("role"))
+
+        // B. Duplicate creation for the same email must fail safely without creating duplicates
+        val duplicateResult =
+          withTimeout(DEFAULT_TIMEOUT_MS) {
+            repo.provisionDepartmentAdmin(
+              fullName = "Dr. Hana Duplicate",
+              email = newAdminEmail,
+              facultyId = facId,
+              departmentId = deptId,
+            )
+          }
+        assertTrue("Duplicate administrator email must be rejected", duplicateResult.isFailure)
+        assertTrue(duplicateResult.exceptionOrNull()?.message.orEmpty().contains("already exists"))
+
+        // C. Existing Auth user with /users/{uid} record is safely linked without duplicate Auth user
+        val linkedResult =
+          withTimeout(DEFAULT_TIMEOUT_MS) {
+            repo.provisionDepartmentAdmin(
+              fullName = "Dr. Linked Chair",
+              email = existingUserEmail,
+              facultyId = facId,
+              departmentId = deptId,
+            )
+          }
+        assertTrue(
+          "Existing Auth + /users account must be linked cleanly: ${linkedResult.exceptionOrNull()}",
+          linkedResult.isSuccess,
+        )
+        val linked = linkedResult.getOrThrow()
+        assertFalse("Must report authAccountCreated=false when reusing existing Auth account", linked.authAccountCreated)
+        assertEquals(existingUserUid, linked.record.uid)
+        assertEquals(superAdminUid, auth.currentUser?.uid)
+      } finally {
+        runCatching { createdSecondaryApp?.delete() }
+      }
     }
 
   companion object {

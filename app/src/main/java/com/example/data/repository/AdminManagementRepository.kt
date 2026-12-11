@@ -20,10 +20,14 @@ import com.example.data.model.TeacherEvaluationReportRow
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuAcademicCatalogFallback
 import com.example.data.model.WcuEvaluationRubricCategories
+import com.example.data.remote.BackendFunctionUnavailableException
 import com.example.data.remote.DepartmentAdminProvisioningGateway
 import com.example.data.remote.DepartmentAdminProvisioningResult
 import com.example.data.remote.FirebaseFunctionsDepartmentAdminProvisioningGateway
 import com.example.data.remote.OperationType
+import com.example.data.remote.SecondaryAuthAccountCreator
+import com.example.data.remote.SecondaryAuthProvisionOutcome
+import com.example.data.remote.SecondaryFirebaseAuthAccountCreator
 import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -44,6 +48,8 @@ class AdminManagementRepository(
   private val auth: FirebaseAuth = Firebase.auth,
   private val provisioningGateway: DepartmentAdminProvisioningGateway =
     FirebaseFunctionsDepartmentAdminProvisioningGateway(),
+  private val secondaryAuthAccountCreator: SecondaryAuthAccountCreator =
+    SecondaryFirebaseAuthAccountCreator(),
 ) {
   constructor(context: Context) : this(
     FirebaseFirestore.getInstance(
@@ -218,14 +224,15 @@ class AdminManagementRepository(
   }
 
   /**
-   * Provisions a Department Admin via the privileged Firebase Admin SDK backend function
-   * (`provisionDepartmentAdmin`) without requiring manual Firebase Auth UID entry.
+   * Provisions a Department Admin without requiring manual Firebase Auth UID entry.
    *
-   * SECURITY INVARIANT:
-   * - Verifies the caller is an active `super_admin` on the client (defense-in-depth) AND
-   *   authoritatively on the backend via Firebase Admin SDK before any Auth/Firestore write.
-   * - Firebase Authentication account creation/lookup and `/admins/{uid}` linking happen
-   *   exclusively on the backend; the active Super Admin's client session is never replaced.
+   * Execution Strategy:
+   * 1. Attempts the privileged `provisionDepartmentAdmin` Cloud Function (Admin SDK) first when
+   *    deployed on a Blaze Firebase project.
+   * 2. If Cloud Functions are not deployed (e.g., Spark $0/month plan), safely falls back to an
+   *    isolated secondary [com.google.firebase.FirebaseApp] auth instance so the active Super Admin
+   *    session is NEVER replaced, while `firestore.rules` strictly enforces `isSuperAdmin()` on
+   *    `/admins/{uid}` creation.
    */
   suspend fun provisionDepartmentAdmin(
     fullName: String,
@@ -233,7 +240,7 @@ class AdminManagementRepository(
     facultyId: String,
     departmentId: String,
   ): Result<DepartmentAdminProvisioningResult> = runCatching {
-    requireActiveSuperAdminCaller()
+    val callerUid = requireActiveSuperAdminCaller()
 
     val cleanFullName = fullName.trim()
     val normalizedEmail = email.trim().lowercase()
@@ -249,12 +256,136 @@ class AdminManagementRepository(
     require(cleanFacultyId.isNotBlank()) { "Faculty assignment is required." }
     require(cleanDepartmentId.isNotBlank()) { "Department assignment is required." }
 
-    provisioningGateway.provisionDepartmentAdmin(
-      fullName = cleanFullName,
-      email = normalizedEmail,
-      facultyId = cleanFacultyId,
-      departmentId = cleanDepartmentId,
-    )
+    try {
+      provisioningGateway.provisionDepartmentAdmin(
+        fullName = cleanFullName,
+        email = normalizedEmail,
+        facultyId = cleanFacultyId,
+        departmentId = cleanDepartmentId,
+      )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: BackendFunctionUnavailableException) {
+      provisionDepartmentAdminViaSecondaryAuth(
+        callerUid = callerUid,
+        fullName = cleanFullName,
+        normalizedEmail = normalizedEmail,
+        facultyId = cleanFacultyId,
+        departmentId = cleanDepartmentId,
+      )
+    }
+  }
+
+  /**
+   * Spark-compatible administrator provisioning using an isolated secondary FirebaseApp for
+   * Firebase Authentication account creation, followed by Super-Admin-authorized Firestore write
+   * strictly enforced by `firestore.rules`.
+   */
+  private suspend fun provisionDepartmentAdminViaSecondaryAuth(
+    callerUid: String,
+    fullName: String,
+    normalizedEmail: String,
+    facultyId: String,
+    departmentId: String,
+  ): DepartmentAdminProvisioningResult {
+    // 1. Prevent duplicate administrator records BEFORE touching Firebase Authentication
+    val existingAdminSnap =
+      db.collection(COLLECTION_ADMINS)
+        .whereEqualTo("email", normalizedEmail)
+        .limit(1)
+        .get()
+        .await()
+    if (!existingAdminSnap.isEmpty) {
+      val existingRole = existingAdminSnap.documents.first().getString("role")
+      if (existingRole == UserProfile.ROLE_SUPER_ADMIN) {
+        throw IllegalArgumentException(
+          "Cannot modify or duplicate an existing SUPER_ADMIN authorization record."
+        )
+      }
+      throw IllegalStateException(
+        "An administrator account already exists for $normalizedEmail. Use Activate/Deactivate or Change Department instead."
+      )
+    }
+
+    // 2. Validate faculty and department existence & ownership BEFORE creating any Auth account
+    val facSnap = db.collection(COLLECTION_FACULTIES).document(facultyId).get().await()
+    val deptSnap = db.collection(COLLECTION_DEPARTMENTS).document(departmentId).get().await()
+    if (!facSnap.exists() || !deptSnap.exists()) {
+      throw IllegalArgumentException(
+        "Selected faculty or department does not exist in Firestore. Please create it first under Faculties/Departments."
+      )
+    }
+    if (deptSnap.getString("facultyId") != facultyId) {
+      throw IllegalArgumentException(
+        "Selected department does not belong to the selected faculty."
+      )
+    }
+
+    // 3. Create Firebase Auth account on isolated secondary FirebaseApp (keeps Super Admin signed in)
+    when (
+      val outcome =
+        secondaryAuthAccountCreator.createAuthAccountWithoutReplacingSession(
+          email = normalizedEmail,
+          displayName = fullName,
+        )
+    ) {
+      is SecondaryAuthProvisionOutcome.Created -> {
+        val createdUid = outcome.uid
+        val firestoreWriteResult =
+          createDepartmentAdminAccount(
+            targetUid = createdUid,
+            fullName = fullName,
+            email = normalizedEmail,
+            facultyId = facultyId,
+            departmentId = departmentId,
+          )
+        if (firestoreWriteResult.isFailure) {
+          // Roll back the newly created Auth user so no orphaned Auth account remains
+          outcome.rollbackDelete()
+          throw (firestoreWriteResult.exceptionOrNull()
+            ?: IllegalStateException("Failed to save administrator record to Firestore."))
+        }
+        // Send password setup link & sign out the secondary Auth instance
+        outcome.sendPasswordResetAndSignOut()
+        return DepartmentAdminProvisioningResult(
+          record = firestoreWriteResult.getOrThrow(),
+          authAccountCreated = true,
+        )
+      }
+
+      SecondaryAuthProvisionOutcome.EmailAlreadyInUse -> {
+        // Safely check if this existing Auth user already has a /users/{uid} record in Firestore
+        val existingUserSnap =
+          db.collection(COLLECTION_USERS)
+            .whereEqualTo("email", normalizedEmail)
+            .limit(1)
+            .get()
+            .await()
+        val matchedUid = existingUserSnap.documents.firstOrNull()?.id?.trim().orEmpty()
+        if (matchedUid.isBlank()) {
+          throw IllegalStateException(
+            "A Firebase Authentication account with email $normalizedEmail already exists, so no duplicate account was created. Use a different administrator email address, or deploy Cloud Functions on Blaze to link pre-existing Auth-only accounts."
+          )
+        }
+        if (matchedUid == callerUid) {
+          throw IllegalArgumentException(
+            "Super Admin cannot overwrite their own authorization record."
+          )
+        }
+        val createdRecord =
+          createDepartmentAdminAccount(
+            targetUid = matchedUid,
+            fullName = fullName,
+            email = normalizedEmail,
+            facultyId = facultyId,
+            departmentId = departmentId,
+          ).getOrThrow()
+        return DepartmentAdminProvisioningResult(
+          record = createdRecord,
+          authAccountCreated = false,
+        )
+      }
+    }
   }
 
   /**
