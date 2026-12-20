@@ -213,20 +213,30 @@ class AdminManagementViewModel(
           _isMutating.value = false
           val created = result.record
           _actionBanner.value =
-            if (result.authAccountCreated) {
-              false to
-                "Department Admin (${created.email}) created and assigned to ${created.departmentId}. A password setup email was sent (they can also use Forgot Password on Admin Login)."
-            } else {
-              false to
-                "Existing Firebase account (${created.email}) linked as Department Admin and assigned to ${created.departmentId}."
+            when {
+              result.authAccountCreated && result.passwordResetEmailSent ->
+                false to
+                  "Department Admin (${created.email}) created and assigned to ${created.departmentId}. A password setup email was sent (they can also use Forgot Password on Admin Login)."
+              result.authAccountCreated && !result.passwordResetEmailSent -> {
+                val reason = result.passwordResetError?.takeIf { it.isNotBlank() } ?: "email dispatch failed"
+                false to
+                  "Department Admin (${created.email}) created and assigned to ${created.departmentId}. Password setup email could not be sent ($reason). Ask them to use Forgot Password on Admin Login."
+              }
+              else ->
+                false to
+                  "Existing Firebase account (${created.email}) linked as Department Admin and assigned to ${created.departmentId}."
             }
           onSuccess()
           loadSuperAdminDashboard(adminProfile)
         }
         .onFailure { error ->
           _isMutating.value = false
-          _actionBanner.value =
-            true to (error.localizedMessage ?: "Failed to create Department Admin account.")
+          val detail =
+            error.message?.takeIf { it.isNotBlank() }
+              ?: error.localizedMessage?.takeIf { it.isNotBlank() }
+              ?: error::class.java.simpleName
+          android.util.Log.e("AdminProvision", "createDepartmentAdmin failed: $detail", error)
+          _actionBanner.value = true to detail
         }
     }
   }

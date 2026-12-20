@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.example.data.model.AdminAccountRecord
 import com.example.data.model.AdminAuditLog
@@ -23,7 +24,6 @@ import com.example.data.model.WcuEvaluationRubricCategories
 import com.example.data.remote.BackendFunctionUnavailableException
 import com.example.data.remote.DepartmentAdminProvisioningGateway
 import com.example.data.remote.DepartmentAdminProvisioningResult
-import com.example.data.remote.FirebaseFunctionsDepartmentAdminProvisioningGateway
 import com.example.data.remote.OperationType
 import com.example.data.remote.SecondaryAuthAccountCreator
 import com.example.data.remote.SecondaryAuthProvisionOutcome
@@ -31,10 +31,12 @@ import com.example.data.remote.SecondaryFirebaseAuthAccountCreator
 import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -46,8 +48,7 @@ import kotlinx.coroutines.tasks.await
 class AdminManagementRepository(
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
-  private val provisioningGateway: DepartmentAdminProvisioningGateway =
-    FirebaseFunctionsDepartmentAdminProvisioningGateway(),
+  private val provisioningGateway: DepartmentAdminProvisioningGateway? = null,
   private val secondaryAuthAccountCreator: SecondaryAuthAccountCreator =
     SecondaryFirebaseAuthAccountCreator(),
 ) {
@@ -63,6 +64,43 @@ class AdminManagementRepository(
       ?: throw SecurityException("Administrator must be signed in before executing admin operations.")
   }
 
+  private fun formatProvisioningError(
+    step: String,
+    e: Throwable,
+    forceSecurityException: Boolean = false,
+  ): Exception {
+    val existingMessage = e.message.orEmpty()
+    if (existingMessage.startsWith("Step [")) {
+      Log.e(TAG_ADMIN_PROVISION, existingMessage, e)
+      return if (forceSecurityException || e is SecurityException) {
+        if (e is SecurityException) e else SecurityException(existingMessage, e)
+      } else if (e is Exception) {
+        e
+      } else {
+        IllegalStateException(existingMessage, e)
+      }
+    }
+    val causes = generateSequence(e) { it.cause }
+    val firestoreEx = causes.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+    val authEx = causes.filterIsInstance<FirebaseAuthException>().firstOrNull()
+    val detail =
+      when {
+        firestoreEx != null ->
+          "Firestore ${firestoreEx.code.name}: ${firestoreEx.localizedMessage ?: firestoreEx.message ?: firestoreEx::class.java.simpleName}"
+        authEx != null ->
+          "Auth ${authEx.errorCode}: ${authEx.localizedMessage ?: authEx.message ?: authEx::class.java.simpleName}"
+        else ->
+          "${e::class.java.simpleName}: ${e.localizedMessage ?: e.message ?: "Unknown error"}"
+      }
+    val message = "Step [$step] failed — $detail"
+    Log.e(TAG_ADMIN_PROVISION, message, e)
+    return if (forceSecurityException || e is SecurityException) {
+      SecurityException(message, e)
+    } else {
+      IllegalStateException(message, e)
+    }
+  }
+
   /**
    * Verifies against `/admins/{callerUid}` that the current authenticated caller is an active `super_admin`.
    * Enforces defense-in-depth alongside Firestore Security Rules and Cloud Functions.
@@ -76,7 +114,11 @@ class AdminManagementRepository(
         throw e
       } catch (e: Exception) {
         handleFirestoreError(e, OperationType.GET, "$COLLECTION_ADMINS/$callerUid")
-        throw SecurityException("Super Admin authorization verification failed.", e)
+        throw formatProvisioningError(
+          step = "verify_super_admin",
+          e = e,
+          forceSecurityException = true,
+        )
       }
     val record =
       if (snap.exists()) {
@@ -87,9 +129,19 @@ class AdminManagementRepository(
       } else {
         null
       }
-    if (record == null || !record.isActive || !record.isSuperAdmin) {
+    if (record == null) {
       throw SecurityException(
-        "Access denied: Only an active SUPER_ADMIN with a valid /admins/{uid} record can manage administrators."
+        "Access denied [verify_super_admin]: Missing /admins/$callerUid authorization record."
+      )
+    }
+    if (!record.isActive) {
+      throw SecurityException(
+        "Access denied [verify_super_admin]: /admins/$callerUid has isActive=false."
+      )
+    }
+    if (!record.isSuperAdmin) {
+      throw SecurityException(
+        "Access denied [verify_super_admin]: /admins/$callerUid has role='${record.role}' (expected 'super_admin')."
       )
     }
     return callerUid
@@ -256,16 +308,27 @@ class AdminManagementRepository(
     require(cleanFacultyId.isNotBlank()) { "Faculty assignment is required." }
     require(cleanDepartmentId.isNotBlank()) { "Department assignment is required." }
 
-    try {
-      provisioningGateway.provisionDepartmentAdmin(
-        fullName = cleanFullName,
-        email = normalizedEmail,
-        facultyId = cleanFacultyId,
-        departmentId = cleanDepartmentId,
-      )
-    } catch (e: CancellationException) {
-      throw e
-    } catch (_: BackendFunctionUnavailableException) {
+    val gateway = provisioningGateway
+    if (gateway != null) {
+      try {
+        gateway.provisionDepartmentAdmin(
+          fullName = cleanFullName,
+          email = normalizedEmail,
+          facultyId = cleanFacultyId,
+          departmentId = cleanDepartmentId,
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: BackendFunctionUnavailableException) {
+        provisionDepartmentAdminViaSecondaryAuth(
+          callerUid = callerUid,
+          fullName = cleanFullName,
+          normalizedEmail = normalizedEmail,
+          facultyId = cleanFacultyId,
+          departmentId = cleanDepartmentId,
+        )
+      }
+    } else {
       provisionDepartmentAdminViaSecondaryAuth(
         callerUid = callerUid,
         fullName = cleanFullName,
@@ -290,11 +353,18 @@ class AdminManagementRepository(
   ): DepartmentAdminProvisioningResult {
     // 1. Prevent duplicate administrator records BEFORE touching Firebase Authentication
     val existingAdminSnap =
-      db.collection(COLLECTION_ADMINS)
-        .whereEqualTo("email", normalizedEmail)
-        .limit(1)
-        .get()
-        .await()
+      try {
+        db.collection(COLLECTION_ADMINS)
+          .whereEqualTo("email", normalizedEmail)
+          .limit(1)
+          .get()
+          .await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.LIST, "$COLLECTION_ADMINS?email=$normalizedEmail")
+        throw formatProvisioningError("check_duplicate_admin", e)
+      }
     if (!existingAdminSnap.isEmpty) {
       val existingRole = existingAdminSnap.documents.first().getString("role")
       if (existingRole == UserProfile.ROLE_SUPER_ADMIN) {
@@ -307,28 +377,104 @@ class AdminManagementRepository(
       )
     }
 
-    // 2. Validate faculty and department existence & ownership BEFORE creating any Auth account
-    val facSnap = db.collection(COLLECTION_FACULTIES).document(facultyId).get().await()
-    val deptSnap = db.collection(COLLECTION_DEPARTMENTS).document(departmentId).get().await()
+    // 2. Ensure selected faculty & department exist in Firestore (auto-materializing built-in
+    // WCU catalog defaults on fresh databases) and verify ownership BEFORE creating any Auth user
+    var facSnap =
+      try {
+        db.collection(COLLECTION_FACULTIES).document(facultyId).get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, "$COLLECTION_FACULTIES/$facultyId")
+        throw formatProvisioningError("read_faculty", e)
+      }
+    if (!facSnap.exists() && WcuAcademicCatalogFallback.hasDefaultFaculty(facultyId)) {
+      val facWrite =
+        upsertFaculty(
+          facultyId = facultyId,
+          name = WcuAcademicCatalogFallback.resolveFacultyName(null, facultyId),
+          description = "Wachemo University Academic Faculty",
+          isActive = true,
+        )
+      if (facWrite.isFailure) {
+        val err = facWrite.exceptionOrNull() ?: IllegalStateException("Failed to create faculty $facultyId.")
+        throw formatProvisioningError("create_default_faculty", err)
+      }
+      facSnap =
+        try {
+          db.collection(COLLECTION_FACULTIES).document(facultyId).get().await()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          handleFirestoreError(e, OperationType.GET, "$COLLECTION_FACULTIES/$facultyId")
+          throw formatProvisioningError("verify_default_faculty", e)
+        }
+    }
+
+    var deptSnap =
+      try {
+        db.collection(COLLECTION_DEPARTMENTS).document(departmentId).get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, "$COLLECTION_DEPARTMENTS/$departmentId")
+        throw formatProvisioningError("read_department", e)
+      }
+    if (
+      !deptSnap.exists() &&
+        facSnap.exists() &&
+        WcuAcademicCatalogFallback.defaultFacultyIdForDepartment(departmentId) == facultyId
+    ) {
+      val deptWrite =
+        upsertDepartment(
+          departmentId = departmentId,
+          name = WcuAcademicCatalogFallback.resolveDepartmentName(null, departmentId),
+          facultyId = facultyId,
+          description = "Wachemo University Academic Department",
+          isActive = true,
+        )
+      if (deptWrite.isFailure) {
+        val err =
+          deptWrite.exceptionOrNull() ?: IllegalStateException("Failed to create department $departmentId.")
+        throw formatProvisioningError("create_default_department", err)
+      }
+      deptSnap =
+        try {
+          db.collection(COLLECTION_DEPARTMENTS).document(departmentId).get().await()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          handleFirestoreError(e, OperationType.GET, "$COLLECTION_DEPARTMENTS/$departmentId")
+          throw formatProvisioningError("verify_default_department", e)
+        }
+    }
+
     if (!facSnap.exists() || !deptSnap.exists()) {
       throw IllegalArgumentException(
-        "Selected faculty or department does not exist in Firestore. Please create it first under Faculties/Departments."
+        "Selected faculty ($facultyId, exists=${facSnap.exists()}) or department ($departmentId, exists=${deptSnap.exists()}) does not exist in Firestore. Please create it first under Faculties/Departments."
       )
     }
-    if (deptSnap.getString("facultyId") != facultyId) {
+    val actualFacultyId = deptSnap.getString("facultyId")
+    if (actualFacultyId != facultyId) {
       throw IllegalArgumentException(
-        "Selected department does not belong to the selected faculty."
+        "Selected department ($departmentId) belongs to faculty '$actualFacultyId', not '$facultyId'."
       )
     }
 
     // 3. Create Firebase Auth account on isolated secondary FirebaseApp (keeps Super Admin signed in)
-    when (
-      val outcome =
+    val outcome =
+      try {
         secondaryAuthAccountCreator.createAuthAccountWithoutReplacingSession(
           email = normalizedEmail,
           displayName = fullName,
         )
-    ) {
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        throw formatProvisioningError("create_auth_account", e)
+      }
+
+    when (outcome) {
       is SecondaryAuthProvisionOutcome.Created -> {
         val createdUid = outcome.uid
         val firestoreWriteResult =
@@ -342,29 +488,42 @@ class AdminManagementRepository(
         if (firestoreWriteResult.isFailure) {
           // Roll back the newly created Auth user so no orphaned Auth account remains
           outcome.rollbackDelete()
-          throw (firestoreWriteResult.exceptionOrNull()
-            ?: IllegalStateException("Failed to save administrator record to Firestore."))
+          val err =
+            firestoreWriteResult.exceptionOrNull()
+              ?: IllegalStateException("Failed to save administrator record to Firestore.")
+          throw formatProvisioningError("write_admin_document", err)
         }
-        // Send password setup link & sign out the secondary Auth instance
-        outcome.sendPasswordResetAndSignOut()
+        // Send password setup link & sign out the secondary Auth instance; report actual outcome
+        val resetResult = outcome.sendPasswordResetAndSignOut()
+        val resetErrorMessage =
+          resetResult.exceptionOrNull()?.let { it.localizedMessage ?: it.message ?: it::class.java.simpleName }
         return DepartmentAdminProvisioningResult(
           record = firestoreWriteResult.getOrThrow(),
           authAccountCreated = true,
+          passwordResetEmailSent = resetResult.isSuccess,
+          passwordResetError = resetErrorMessage,
         )
       }
 
       SecondaryAuthProvisionOutcome.EmailAlreadyInUse -> {
         // Safely check if this existing Auth user already has a /users/{uid} record in Firestore
         val existingUserSnap =
-          db.collection(COLLECTION_USERS)
-            .whereEqualTo("email", normalizedEmail)
-            .limit(1)
-            .get()
-            .await()
+          try {
+            db.collection(COLLECTION_USERS)
+              .whereEqualTo("email", normalizedEmail)
+              .limit(1)
+              .get()
+              .await()
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "$COLLECTION_USERS?email=$normalizedEmail")
+            throw formatProvisioningError("lookup_existing_user", e)
+          }
         val matchedUid = existingUserSnap.documents.firstOrNull()?.id?.trim().orEmpty()
         if (matchedUid.isBlank()) {
           throw IllegalStateException(
-            "A Firebase Authentication account with email $normalizedEmail already exists, so no duplicate account was created. Use a different administrator email address, or deploy Cloud Functions on Blaze to link pre-existing Auth-only accounts."
+            "Step [lookup_existing_user]: A Firebase Authentication account with email $normalizedEmail already exists, and no matching /users/{uid} document was found. No duplicate account was created. Use a different administrator email address."
           )
         }
         if (matchedUid == callerUid) {
@@ -372,17 +531,23 @@ class AdminManagementRepository(
             "Super Admin cannot overwrite their own authorization record."
           )
         }
-        val createdRecord =
+        val linkedResult =
           createDepartmentAdminAccount(
             targetUid = matchedUid,
             fullName = fullName,
             email = normalizedEmail,
             facultyId = facultyId,
             departmentId = departmentId,
-          ).getOrThrow()
+          )
+        val createdRecord =
+          linkedResult.getOrElse { err ->
+            throw formatProvisioningError("link_existing_admin_document", err)
+          }
         return DepartmentAdminProvisioningResult(
           record = createdRecord,
           authAccountCreated = false,
+          passwordResetEmailSent = false,
+          passwordResetError = null,
         )
       }
     }
@@ -427,10 +592,11 @@ class AdminManagementRepository(
         docRef.get().await()
       } catch (e: CancellationException) {
         throw e
-      } catch (_: Exception) {
-        null
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, docRef.path)
+        throw formatProvisioningError("check_existing_admin_uid", e)
       }
-    if (existingTargetSnap != null && existingTargetSnap.exists()) {
+    if (existingTargetSnap.exists()) {
       val existingRole = existingTargetSnap.getString("role")
       if (existingRole == UserProfile.ROLE_SUPER_ADMIN) {
         throw SecurityException("Cannot overwrite an existing SUPER_ADMIN authorization record.")
@@ -456,34 +622,49 @@ class AdminManagementRepository(
 
     try {
       docRef.set(payload).await()
-      recordAuditLog(
-        actorRole = UserProfile.ROLE_SUPER_ADMIN,
-        assignedDepartmentId = "",
-        action = "CREATE_DEPARTMENT_ADMIN",
-        targetCollection = COLLECTION_ADMINS,
-        targetDocumentId = cleanTargetUid,
-        details = "Authorized Department Admin $normalizedEmail ($cleanTargetUid) assigned to $departmentId ($facultyId)",
-      )
-      val snap = docRef.get().await()
-      snap.toObject(
-        AdminAccountRecord::class.java,
-        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-      ) ?: AdminAccountRecord(
-        uid = cleanTargetUid,
-        fullName = fullName.trim(),
-        email = normalizedEmail,
-        role = UserProfile.ROLE_DEPARTMENT_ADMIN,
-        facultyId = facultyId.trim(),
-        departmentId = departmentId.trim(),
-        isActive = true,
-        createdBy = callerUid,
-      )
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.CREATE, docRef.path)
-      throw e
+      throw formatProvisioningError("write_admin_document", e)
     }
+
+    // Best-effort audit log & read-back after docRef.set() already succeeded so a transient read
+    // error never falsely rolls back a valid Auth user or leaves /admins/{uid} orphaned.
+    recordAuditLog(
+      actorRole = UserProfile.ROLE_SUPER_ADMIN,
+      assignedDepartmentId = "",
+      action = "CREATE_DEPARTMENT_ADMIN",
+      targetCollection = COLLECTION_ADMINS,
+      targetDocumentId = cleanTargetUid,
+      details = "Authorized Department Admin $normalizedEmail ($cleanTargetUid) assigned to $departmentId ($facultyId)",
+    ).onFailure { err ->
+      Log.w(TAG_ADMIN_PROVISION, "Audit log write failed for $cleanTargetUid: ${err.localizedMessage ?: err.message}")
+    }
+
+    val snap =
+      try {
+        docRef.get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG_ADMIN_PROVISION, "Post-write read-back failed for ${docRef.path}: ${e.localizedMessage ?: e.message}")
+        null
+      }
+
+    snap?.toObject(
+      AdminAccountRecord::class.java,
+      DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+    ) ?: AdminAccountRecord(
+      uid = cleanTargetUid,
+      fullName = fullName.trim(),
+      email = normalizedEmail,
+      role = UserProfile.ROLE_DEPARTMENT_ADMIN,
+      facultyId = facultyId.trim(),
+      departmentId = departmentId.trim(),
+      isActive = true,
+      createdBy = callerUid,
+    )
   }
 
   /**
@@ -1537,6 +1718,7 @@ class AdminManagementRepository(
     const val COLLECTION_SEMESTERS = "semesters"
     const val COLLECTION_EVALUATIONS = "evaluations"
     const val ACTION_EXPORT_EVALUATION_REPORT = "EXPORT_EVALUATION_REPORT"
+    private const val TAG_ADMIN_PROVISION = "AdminProvision"
 
     fun classifyRating(score: Double, evaluationCount: Int): String {
       if (evaluationCount <= 0 || score <= 0.0) return "No Submissions Yet"

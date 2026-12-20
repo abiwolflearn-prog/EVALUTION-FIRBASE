@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -347,7 +348,15 @@ fun SuperAdminDashboardScreen(
             )
           }
 
+          val listState = rememberLazyListState()
+          LaunchedEffect(actionBanner) {
+            if (actionBanner != null) {
+              listState.animateScrollToItem(0)
+            }
+          }
+
           LazyColumn(
+            state = listState,
             modifier = Modifier
               .fillMaxSize()
               .padding(horizontal = 16.dp),
@@ -1419,14 +1428,24 @@ private fun SuperAdminManageAdminsSection(
   var fullNameInput by rememberSaveable { mutableStateOf("") }
   var emailInput by rememberSaveable { mutableStateOf("") }
   var selectedFacultyId by rememberSaveable {
-    mutableStateOf(faculties.firstOrNull()?.id ?: "fac_eng_tech")
+    mutableStateOf(faculties.firstOrNull()?.id.orEmpty())
+  }
+  LaunchedEffect(faculties) {
+    if (faculties.none { it.id == selectedFacultyId }) {
+      selectedFacultyId = faculties.firstOrNull()?.id.orEmpty()
+    }
   }
   val filteredDepartments =
     remember(selectedFacultyId, allDepartments) {
       allDepartments.filter { it.facultyId == selectedFacultyId }
     }
   var selectedDepartmentId by rememberSaveable(selectedFacultyId) {
-    mutableStateOf(filteredDepartments.firstOrNull()?.id ?: "dep_se")
+    mutableStateOf(filteredDepartments.firstOrNull()?.id.orEmpty())
+  }
+  LaunchedEffect(filteredDepartments) {
+    if (filteredDepartments.none { it.id == selectedDepartmentId }) {
+      selectedDepartmentId = filteredDepartments.firstOrNull()?.id.orEmpty()
+    }
   }
   var facultyDropdownExpanded by remember { mutableStateOf(false) }
   var deptDropdownExpanded by remember { mutableStateOf(false) }

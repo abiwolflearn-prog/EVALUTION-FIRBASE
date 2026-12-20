@@ -1,9 +1,11 @@
 package com.example.data.remote
 
+import android.util.Log
 import com.example.data.model.AdminAccountRecord
 import com.example.data.model.UserProfile
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.userProfileChangeRequest
 import com.google.firebase.functions.FirebaseFunctions
@@ -15,6 +17,8 @@ import kotlinx.coroutines.tasks.await
 data class DepartmentAdminProvisioningResult(
   val record: AdminAccountRecord,
   val authAccountCreated: Boolean,
+  val passwordResetEmailSent: Boolean = true,
+  val passwordResetError: String? = null,
 )
 
 /**
@@ -39,7 +43,7 @@ sealed interface SecondaryAuthProvisionOutcome {
   data class Created(
     val uid: String,
     val rollbackDelete: suspend () -> Unit,
-    val sendPasswordResetAndSignOut: suspend () -> Unit,
+    val sendPasswordResetAndSignOut: suspend () -> Result<Unit>,
   ) : SecondaryAuthProvisionOutcome
 
   data object EmailAlreadyInUse : SecondaryAuthProvisionOutcome
@@ -67,7 +71,20 @@ class SecondaryFirebaseAuthAccountCreator(
   ): SecondaryAuthProvisionOutcome {
     val normalizedEmail = email.trim().lowercase()
     val cleanDisplayName = displayName.trim()
-    val secondaryAuth = secondaryAuthProvider()
+    val secondaryAuth =
+      try {
+        secondaryAuthProvider()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        val msg = "Secondary FirebaseApp Auth initialization failed: ${e::class.java.simpleName}: ${e.localizedMessage ?: e.message}"
+        Log.e(TAG, msg, e)
+        throw IllegalStateException(msg, e)
+      }
+
+    // Ensure the isolated secondary session starts clean without touching primary Auth
+    runCatching { secondaryAuth.signOut() }
+
     val tempPassword = generateSecureTemporaryPassword()
 
     val authResult =
@@ -76,14 +93,24 @@ class SecondaryFirebaseAuthAccountCreator(
       } catch (e: CancellationException) {
         throw e
       } catch (_: FirebaseAuthUserCollisionException) {
-        secondaryAuth.signOut()
+        runCatching { secondaryAuth.signOut() }
         return SecondaryAuthProvisionOutcome.EmailAlreadyInUse
+      } catch (e: FirebaseAuthException) {
+        runCatching { secondaryAuth.signOut() }
+        val detail = "Auth ${e.errorCode}: ${e.localizedMessage ?: e.message ?: "Authentication error"}"
+        Log.e(TAG, "createUserWithEmailAndPassword failed — $detail", e)
+        throw IllegalStateException(detail, e)
+      } catch (e: Exception) {
+        runCatching { secondaryAuth.signOut() }
+        val detail = "${e::class.java.simpleName}: ${e.localizedMessage ?: e.message ?: "Unknown Auth error"}"
+        Log.e(TAG, "createUserWithEmailAndPassword failed — $detail", e)
+        throw IllegalStateException(detail, e)
       }
 
     val createdUser =
       authResult.user
         ?: run {
-          secondaryAuth.signOut()
+          runCatching { secondaryAuth.signOut() }
           throw IllegalStateException(
             "Firebase Authentication did not return a user record for $normalizedEmail."
           )
@@ -93,6 +120,8 @@ class SecondaryFirebaseAuthAccountCreator(
     runCatching {
       val profileUpdates = userProfileChangeRequest { this.displayName = cleanDisplayName }
       createdUser.updateProfile(profileUpdates).await()
+    }.onFailure { e ->
+      Log.w(TAG, "Display name update failed for ${createdUser.uid}: ${e.localizedMessage ?: e.message}")
     }
 
     return SecondaryAuthProvisionOutcome.Created(
@@ -100,23 +129,35 @@ class SecondaryFirebaseAuthAccountCreator(
       rollbackDelete = {
         try {
           createdUser.delete().await()
+          Log.w(TAG, "Rolled back newly created Auth user ${createdUser.uid} after Firestore failure.")
         } catch (e: CancellationException) {
           throw e
-        } catch (_: Exception) {
-          // Best-effort cleanup if rollback fails
+        } catch (e: Exception) {
+          Log.e(
+            TAG,
+            "Failed to roll back Auth user ${createdUser.uid}: ${e::class.java.simpleName}: ${e.localizedMessage ?: e.message}",
+            e,
+          )
         } finally {
-          secondaryAuth.signOut()
+          runCatching { secondaryAuth.signOut() }
         }
       },
       sendPasswordResetAndSignOut = {
         try {
           secondaryAuth.sendPasswordResetEmail(normalizedEmail).await()
+          Result.success(Unit)
         } catch (e: CancellationException) {
           throw e
-        } catch (_: Exception) {
-          // Admin can still trigger Forgot Password from the Admin Login screen
+        } catch (e: FirebaseAuthException) {
+          val detail = "Auth ${e.errorCode}: ${e.localizedMessage ?: e.message ?: "Password reset failed"}"
+          Log.e(TAG, "sendPasswordResetEmail failed for $normalizedEmail — $detail", e)
+          Result.failure(IllegalStateException(detail, e))
+        } catch (e: Exception) {
+          val detail = "${e::class.java.simpleName}: ${e.localizedMessage ?: e.message ?: "Password reset failed"}"
+          Log.e(TAG, "sendPasswordResetEmail failed for $normalizedEmail — $detail", e)
+          Result.failure(IllegalStateException(detail, e))
         } finally {
-          secondaryAuth.signOut()
+          runCatching { secondaryAuth.signOut() }
         }
       },
     )
@@ -124,6 +165,7 @@ class SecondaryFirebaseAuthAccountCreator(
 
   companion object {
     const val SECONDARY_APP_NAME = "wcu_admin_provisioner"
+    private const val TAG = "AdminProvision"
     private val secureRandom = SecureRandom()
     private const val UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ"
     private const val LOWER = "abcdefghijkmnopqrstuvwxyz"
@@ -133,11 +175,15 @@ class SecondaryFirebaseAuthAccountCreator(
 
     fun getOrCreateSecondaryAuth(primaryApp: FirebaseApp = FirebaseApp.getInstance()): FirebaseAuth {
       synchronized(this) {
+        val options = primaryApp.options
+        require(options.apiKey.isNotBlank() && options.projectId.orEmpty().isNotBlank()) {
+          "Primary FirebaseApp options are missing apiKey or projectId; cannot initialize secondary Auth."
+        }
         val appContext = primaryApp.applicationContext
         val existing =
           FirebaseApp.getApps(appContext).firstOrNull { it.name == SECONDARY_APP_NAME }
         val secondaryApp =
-          existing ?: FirebaseApp.initializeApp(appContext, primaryApp.options, SECONDARY_APP_NAME)
+          existing ?: FirebaseApp.initializeApp(appContext, options, SECONDARY_APP_NAME)
         return FirebaseAuth.getInstance(secondaryApp)
       }
     }
@@ -281,15 +327,18 @@ class FirebaseFunctionsDepartmentAdminProvisioningGateway(
         )
       FirebaseFunctionsException.Code.NOT_FOUND,
       FirebaseFunctionsException.Code.UNAVAILABLE,
-      FirebaseFunctionsException.Code.UNIMPLEMENTED ->
+      FirebaseFunctionsException.Code.UNIMPLEMENTED,
+      FirebaseFunctionsException.Code.INTERNAL,
+      FirebaseFunctionsException.Code.UNKNOWN,
+      FirebaseFunctionsException.Code.DEADLINE_EXCEEDED ->
         BackendFunctionUnavailableException(
           "Administrator provisioning Cloud Function (provisionDepartmentAdmin) is not deployed.",
           e,
         )
       else ->
-        IllegalStateException(
+        BackendFunctionUnavailableException(
           serverMessage.ifBlank {
-            "Failed to create administrator on the backend (${e.code})."
+            "Administrator provisioning Cloud Function is unavailable (${e.code})."
           },
           e,
         )

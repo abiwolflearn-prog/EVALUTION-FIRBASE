@@ -164,6 +164,28 @@ object WcuAcademicCatalogFallback {
       "dep_plant" to "Plant Science (PLSC)",
     )
 
+  private val departmentToFaculty =
+    mapOf(
+      "dep_se" to "fac_eng_tech",
+      "dep_cs" to "fac_eng_tech",
+      "dep_it" to "fac_eng_tech",
+      "dep_ece" to "fac_eng_tech",
+      "dep_civil" to "fac_eng_tech",
+      "dep_math" to "fac_nat_comp",
+      "dep_stat" to "fac_nat_comp",
+      "dep_nurs" to "fac_med_health",
+      "dep_ph" to "fac_med_health",
+      "dep_acct" to "fac_bus_econ",
+      "dep_mgmt" to "fac_bus_econ",
+      "dep_law" to "fac_soc_hum",
+      "dep_plant" to "fac_agri",
+    )
+
+  fun hasDefaultFaculty(facultyId: String): Boolean = facultyNames.containsKey(facultyId)
+
+  fun defaultFacultyIdForDepartment(departmentId: String): String? =
+    departmentToFaculty[departmentId]
+
   fun resolveFacultyName(faculty: Faculty?, facultyId: String): String {
     if (faculty != null && faculty.name.isNotBlank()) return faculty.name
     return facultyNames[facultyId] ?: facultyId.ifBlank { "Unassigned Faculty" }

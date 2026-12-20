@@ -6,6 +6,8 @@ import com.example.data.model.UserProfile
 import com.example.data.remote.BackendFunctionUnavailableException
 import com.example.data.remote.DepartmentAdminProvisioningGateway
 import com.example.data.remote.DepartmentAdminProvisioningResult
+import com.example.data.remote.SecondaryAuthAccountCreator
+import com.example.data.remote.SecondaryAuthProvisionOutcome
 import com.example.data.remote.SecondaryFirebaseAuthAccountCreator
 import com.example.data.repository.AdminManagementRepository
 import com.google.firebase.FirebaseApp
@@ -341,27 +343,23 @@ class AdminCreationWithoutManualUidTest : FirestoreEmulatorTestBase() {
         }
 
       // Wire real secondary FirebaseApp to the local Firebase Auth Emulator
-      var createdSecondaryApp: FirebaseApp? = null
+      val secondaryAppName = "${SecondaryFirebaseAuthAccountCreator.SECONDARY_APP_NAME}_$suffix"
       val secondaryCreator =
         SecondaryFirebaseAuthAccountCreator(
           secondaryAuthProvider = {
             val primaryApp = FirebaseApp.getInstance()
             val appContext = primaryApp.applicationContext
             val existingApp =
-              FirebaseApp.getApps(appContext).firstOrNull {
-                it.name == SecondaryFirebaseAuthAccountCreator.SECONDARY_APP_NAME
-              }
+              FirebaseApp.getApps(appContext).firstOrNull { it.name == secondaryAppName }
             if (existingApp != null) {
-              createdSecondaryApp = existingApp
               FirebaseAuth.getInstance(existingApp)
             } else {
               val createdApp =
                 FirebaseApp.initializeApp(
                   appContext,
                   primaryApp.options,
-                  SecondaryFirebaseAuthAccountCreator.SECONDARY_APP_NAME,
+                  secondaryAppName,
                 )
-              createdSecondaryApp = createdApp
               FirebaseAuth.getInstance(createdApp).apply { useEmulator("127.0.0.1", 9099) }
             }
           }
@@ -445,8 +443,207 @@ class AdminCreationWithoutManualUidTest : FirestoreEmulatorTestBase() {
         assertEquals(existingUserUid, linked.record.uid)
         assertEquals(superAdminUid, auth.currentUser?.uid)
       } finally {
-        runCatching { createdSecondaryApp?.delete() }
+        // Keep test app isolated by unique suffix; no shared singleton deletion
       }
+    }
+
+  @Test
+  fun `5 default spark provisioning auto-creates missing catalog faculty and department on a fresh database without cloud functions`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val newAdminEmail = "fresh_db_chair_$suffix@wcu.edu.et"
+
+      // Sign in as active Super Admin on a database where fac_eng_tech / dep_se are NOT pre-seeded
+      val superAdminUid = signInVerifiedAdminTestUser("super_fresh_$suffix@wcu.edu.et")
+
+      val secondaryAppName = "${SecondaryFirebaseAuthAccountCreator.SECONDARY_APP_NAME}_$suffix"
+      val secondaryCreator =
+        SecondaryFirebaseAuthAccountCreator(
+          secondaryAuthProvider = {
+            val primaryApp = FirebaseApp.getInstance()
+            val appContext = primaryApp.applicationContext
+            val existingApp =
+              FirebaseApp.getApps(appContext).firstOrNull { it.name == secondaryAppName }
+            if (existingApp != null) {
+              FirebaseAuth.getInstance(existingApp)
+            } else {
+              val createdApp =
+                FirebaseApp.initializeApp(
+                  appContext,
+                  primaryApp.options,
+                  secondaryAppName,
+                )
+              FirebaseAuth.getInstance(createdApp).apply { useEmulator("127.0.0.1", 9099) }
+            }
+          }
+        )
+
+      try {
+        // Default provisioningGateway = null (Spark default; never calls cloudfunctions.net)
+        val repo =
+          AdminManagementRepository(
+            db = firestore,
+            auth = auth,
+            secondaryAuthAccountCreator = secondaryCreator,
+          )
+
+        val result =
+          withTimeout(DEFAULT_TIMEOUT_MS) {
+            repo.provisionDepartmentAdmin(
+              fullName = "Dr. Fresh Catalog Chair",
+              email = newAdminEmail,
+              facultyId = "fac_eng_tech",
+              departmentId = "dep_se",
+            )
+          }
+
+        assertTrue(
+          "Fresh-DB Spark provisioning must succeed on first tap: ${result.exceptionOrNull()}",
+          result.isSuccess,
+        )
+        val provisioned = result.getOrThrow()
+        assertTrue(provisioned.authAccountCreated)
+        assertEquals("fac_eng_tech", provisioned.record.facultyId)
+        assertEquals("dep_se", provisioned.record.departmentId)
+        assertEquals(superAdminUid, auth.currentUser?.uid)
+
+        // Confirm fac_eng_tech, dep_se, and /admins/{uid} were persisted in Firestore
+        val facSnap = withTimeout(DEFAULT_TIMEOUT_MS) { firestore.collection("faculties").document("fac_eng_tech").get().await() }
+        val deptSnap = withTimeout(DEFAULT_TIMEOUT_MS) { firestore.collection("departments").document("dep_se").get().await() }
+        val adminSnap = withTimeout(DEFAULT_TIMEOUT_MS) { firestore.collection("admins").document(provisioned.record.uid).get().await() }
+        assertTrue("Default faculty must be materialized in Firestore", facSnap.exists())
+        assertTrue("Default department must be materialized in Firestore", deptSnap.exists())
+        assertTrue("New Department Admin must be persisted in /admins/{uid}", adminSnap.exists())
+      } finally {
+        // Keep test app isolated by unique suffix
+      }
+    }
+
+  @Test
+  fun `6 viewModel honestly reports password setup email failure instead of claiming it was sent`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val superAdminUid = signInVerifiedAdminTestUser("super_reset_fail_$suffix@wcu.edu.et")
+      val superProfile =
+        UserProfile(
+          uid = superAdminUid,
+          fullName = "WCU Super Admin",
+          email = "super_reset_fail_$suffix@wcu.edu.et",
+          role = UserProfile.ROLE_SUPER_ADMIN,
+        )
+
+      val fakeGateway =
+        FakeBackendProvisioningGateway { fullName, email, facId, deptId ->
+          DepartmentAdminProvisioningResult(
+            record =
+              AdminAccountRecord(
+                uid = "srv_reset_uid_$suffix",
+                fullName = fullName,
+                email = email,
+                role = UserProfile.ROLE_DEPARTMENT_ADMIN,
+                facultyId = facId,
+                departmentId = deptId,
+                isActive = true,
+                createdBy = superAdminUid,
+              ),
+            authAccountCreated = true,
+            passwordResetEmailSent = false,
+            passwordResetError = "Auth ERROR_TOO_MANY_REQUESTS: quota exceeded",
+          )
+        }
+
+      val repo = AdminManagementRepository(firestore, auth, provisioningGateway = fakeGateway)
+      val viewModel = AdminManagementViewModel(repository = repo, demoModeEnabled = false)
+
+      viewModel.createDepartmentAdmin(
+        fullName = "Dr. Reset Failure",
+        email = "reset_fail_$suffix@wcu.edu.et",
+        facultyId = "fac_eng_tech",
+        departmentId = "dep_se",
+        adminProfile = superProfile,
+      )
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        while (viewModel.actionBanner.value == null) delay(25)
+      }
+
+      val banner = viewModel.actionBanner.value
+      assertNotNull(banner)
+      assertFalse("Account creation succeeded even though reset email failed", banner!!.first)
+      assertTrue(
+        "Banner must clearly state email could not be sent: ${banner.second}",
+        banner.second.contains("Password setup email could not be sent"),
+      )
+      assertTrue(
+        "Banner must include exact Auth error code: ${banner.second}",
+        banner.second.contains("ERROR_TOO_MANY_REQUESTS"),
+      )
+      assertFalse(
+        "Banner must NOT falsely claim a password setup email was sent",
+        banner.second.contains("A password setup email was sent"),
+      )
+    }
+
+  @Test
+  fun `7 firestore failure during admin write rolls back newly created auth account and exposes exact step and error`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val facId = "fac_rollback_$suffix"
+      val deptId = "dep_rollback_$suffix"
+      val superAdminUid = signInVerifiedAdminTestUser("super_rollback_$suffix@wcu.edu.et")
+      val seedRepo = AdminManagementRepository(firestore, auth)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        seedRepo.upsertFaculty(facId, "College of Engineering", "CET").getOrThrow()
+        seedRepo.upsertDepartment(deptId, "Software Engineering", facId, "SE").getOrThrow()
+      }
+
+      // Return an invalid UID that passes Auth creation stub but fails Firestore admin validation
+      // (or caller UID itself so createDepartmentAdminAccount throws immediately after Auth creation)
+      var rollbackInvoked = false
+      val stubSecondaryCreator =
+        object : SecondaryAuthAccountCreator {
+          override suspend fun createAuthAccountWithoutReplacingSession(
+            email: String,
+            displayName: String,
+          ): SecondaryAuthProvisionOutcome {
+            return SecondaryAuthProvisionOutcome.Created(
+              uid = superAdminUid,
+              rollbackDelete = { rollbackInvoked = true },
+              sendPasswordResetAndSignOut = {
+                throw AssertionError("Password reset email must NOT be sent if Firestore write fails")
+              },
+            )
+          }
+        }
+
+      val repo =
+        AdminManagementRepository(
+          db = firestore,
+          auth = auth,
+          secondaryAuthAccountCreator = stubSecondaryCreator,
+        )
+
+      val result =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          repo.provisionDepartmentAdmin(
+            fullName = "Dr. Rollback Test",
+            email = "rollback_$suffix@wcu.edu.et",
+            facultyId = facId,
+            departmentId = deptId,
+          )
+        }
+
+      assertTrue("Provisioning must fail when Firestore admin write fails", result.isFailure)
+      assertTrue("rollbackDelete must be invoked when Firestore write fails", rollbackInvoked)
+      val msg = result.exceptionOrNull()?.message.orEmpty()
+      assertTrue(
+        "Error must expose failing step name: $msg",
+        msg.contains("Step [write_admin_document]"),
+      )
+      assertEquals(
+        "Super Admin session must remain intact",
+        superAdminUid,
+        auth.currentUser?.uid,
+      )
     }
 
   companion object {
