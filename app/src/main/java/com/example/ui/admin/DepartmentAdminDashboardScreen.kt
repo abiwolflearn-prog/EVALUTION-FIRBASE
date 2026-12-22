@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -120,6 +121,7 @@ fun DepartmentAdminDashboardScreen(
 
   var currentSection by rememberSaveable { mutableStateOf(DepartmentAdminSection.DASHBOARD) }
   var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
+  var pendingDeleteStudent by remember { mutableStateOf<UserProfile?>(null) }
 
   if (currentSection != DepartmentAdminSection.DASHBOARD) {
     BackHandler { currentSection = DepartmentAdminSection.DASHBOARD }
@@ -149,6 +151,24 @@ fun DepartmentAdminDashboardScreen(
         TextButton(onClick = { showLogoutDialog = false }) {
           Text("Cancel")
         }
+      },
+    )
+  }
+
+  pendingDeleteStudent?.let { targetStudent ->
+    ConfirmDeleteDialog(
+      title = "Delete or Archive Student",
+      recordName = "${targetStudent.fullName} (${targetStudent.studentId} • ${targetStudent.email})",
+      recordType = "Student",
+      impactMessage = "If this student has submitted evaluations, their profile will be safely archived (deactivated) so evaluation history remains intact. If they have no evaluations, their Firestore profile will be permanently deleted. Without Cloud Functions/Admin SDK, the Firebase Auth login credential requires removal in Firebase Console.",
+      confirmLabel = "Delete / Archive",
+      isMutating = isMutating,
+      confirmTestTag = "dept_admin_confirm_delete_student_button",
+      reasonTestTag = "dept_admin_delete_student_reason_input",
+      onDismiss = { pendingDeleteStudent = null },
+      onConfirm = { reason ->
+        viewModel.deleteStudentAsDepartmentAdmin(targetStudent, reason, adminRecord)
+        pendingDeleteStudent = null
       },
     )
   }
@@ -549,11 +569,20 @@ fun DepartmentAdminDashboardScreen(
                                   color = MaterialTheme.colorScheme.error,
                                 )
                               }
-                              Row(
+                              if (!student.isActive) {
+                                Text(
+                                  text = "ARCHIVED / INACTIVE (Evaluation history preserved)",
+                                  style = MaterialTheme.typography.labelSmall,
+                                  color = MaterialTheme.colorScheme.error,
+                                  fontWeight = FontWeight.SemiBold,
+                                )
+                              }
+                              FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                               ) {
-                                if (!student.isRegistrationApproved) {
+                                if (!student.isRegistrationApproved && student.isActive) {
                                   Button(
                                     onClick = {
                                       viewModel.reviewStudentRegistrationAsDepartmentAdmin(
@@ -563,25 +592,33 @@ fun DepartmentAdminDashboardScreen(
                                       )
                                     },
                                     enabled = !isMutating,
-                                    modifier = Modifier
-                                      .weight(1f)
-                                      .testTag("dept_admin_approve_student_${student.uid}"),
+                                    modifier = Modifier.testTag("dept_admin_approve_student_${student.uid}"),
                                   ) {
                                     Text("Approve")
                                   }
                                 }
-                                if (!student.isRegistrationRejected) {
+                                if (!student.isRegistrationRejected && student.isActive) {
                                   OutlinedButton(
                                     onClick = {
                                       rejectionReasonInput = ""
                                       rejectingStudent = student
                                     },
                                     enabled = !isMutating,
-                                    modifier = Modifier
-                                      .weight(1f)
-                                      .testTag("dept_admin_reject_student_${student.uid}"),
+                                    modifier = Modifier.testTag("dept_admin_reject_student_${student.uid}"),
                                   ) {
                                     Text("Reject")
+                                  }
+                                }
+                                if (student.isActive) {
+                                  OutlinedButton(
+                                    onClick = { pendingDeleteStudent = student },
+                                    enabled = !isMutating,
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                      contentColor = MaterialTheme.colorScheme.error,
+                                    ),
+                                    modifier = Modifier.testTag("dept_admin_delete_student_${student.uid}"),
+                                  ) {
+                                    Text("Delete")
                                   }
                                 }
                               }

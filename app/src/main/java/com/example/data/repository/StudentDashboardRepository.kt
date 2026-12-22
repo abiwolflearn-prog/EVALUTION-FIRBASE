@@ -293,22 +293,52 @@ class StudentDashboardRepository(
     }
   }
 
-  private suspend fun fetchActiveSemesterOrNull(): Semester? {
+  private suspend fun fetchActiveSemesters(): List<Semester> {
     return try {
       val querySnapshot =
         db.collection(COLLECTION_SEMESTERS)
           .whereEqualTo("isActive", true)
           .get()
           .await()
-      querySnapshot
-        .toObjects(Semester::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-        .firstOrNull()
+      querySnapshot.toObjects(
+        Semester::class.java,
+        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+      )
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.LIST, COLLECTION_SEMESTERS)
-      null
+      emptyList()
     }
+  }
+
+  private suspend fun fetchActiveSemesterOrNull(): Semester? =
+    fetchActiveSemesters().let { list ->
+      list.firstOrNull { it.isEvaluationOpen } ?: list.firstOrNull()
+    }
+
+  private fun resolveSemesterForCourse(
+    activeSemesters: List<Semester>,
+    course: Course,
+  ): Semester? {
+    if (activeSemesters.isEmpty()) return null
+    val courseSemesterId = course.semesterId.trim()
+    if (courseSemesterId.isNotBlank()) {
+      activeSemesters.firstOrNull { it.id == courseSemesterId }?.let { return it }
+    }
+    val courseAcademicYear = course.academicYear.trim()
+    val courseSemesterLabel = CourseAssignmentOptions.resolveCourseSemesterLabel(course)
+    activeSemesters
+      .firstOrNull { sem ->
+        val matchesYear =
+          courseAcademicYear.isBlank() || sem.academicYear.trim() == courseAcademicYear
+        val matchesLabel =
+          courseSemesterLabel !in CourseAssignmentOptions.SEMESTER_OPTIONS ||
+            CourseAssignmentOptions.normalizeSemesterLabel(sem.name) == courseSemesterLabel
+        matchesYear && matchesLabel
+      }
+      ?.let { return it }
+    return activeSemesters.firstOrNull { it.isEvaluationOpen } ?: activeSemesters.firstOrNull()
   }
 
   private suspend fun fetchActiveTeachersForDepartment(departmentId: String): List<Teacher> {
@@ -529,6 +559,70 @@ class StudentDashboardRepository(
    * - 6 category averages (`cat_1`..`cat_6`) and `overallScore` accurately calculated
    * - Duplicate evaluation submission prevention
    */
+  private suspend fun fetchTeacherForSubmission(teacherId: String): Teacher? {
+    val docRef = db.collection(COLLECTION_TEACHERS).document(teacherId)
+    return try {
+      val snap = docRef.get().await()
+      if (!snap.exists()) return null
+      snap.toObject(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: FirebaseFirestoreException) {
+      handleFirestoreError(e, OperationType.GET, docRef.path)
+      throw formatEvaluationFirestoreException(e, "unable to verify assigned teacher '$teacherId'")
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.GET, docRef.path)
+      throw e
+    }
+  }
+
+  private suspend fun fetchCourseForSubmission(courseId: String): Course? {
+    val docRef = db.collection(COLLECTION_COURSES).document(courseId)
+    return try {
+      val snap = docRef.get().await()
+      if (!snap.exists()) return null
+      snap.toObject(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: FirebaseFirestoreException) {
+      handleFirestoreError(e, OperationType.GET, docRef.path)
+      if (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+        throw SecurityException(
+          "You do not have permission to evaluate course '$courseId'. Ensure it is active and assigned to your department, year of study, and semester.",
+          e,
+        )
+      }
+      throw formatEvaluationFirestoreException(e, "unable to verify course '$courseId'")
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.GET, docRef.path)
+      throw e
+    }
+  }
+
+  private fun formatEvaluationFirestoreException(
+    e: FirebaseFirestoreException,
+    context: String,
+  ): Exception =
+    when (e.code) {
+      FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+        SecurityException(
+          "Evaluation rejected by security rules ($context). Confirm your email is verified, registration is APPROVED, the teacher/course are active and assigned to your department, year, and semester, and you have not already submitted this evaluation.",
+          e,
+        )
+      FirebaseFirestoreException.Code.ALREADY_EXISTS ->
+        IllegalStateException(
+          "Duplicate evaluation prevented: you have already submitted an evaluation for this course and semester.",
+          e,
+        )
+      FirebaseFirestoreException.Code.UNAVAILABLE ->
+        IllegalStateException(
+          "Network error while submitting evaluation ($context). Please check your connection and try again.",
+          e,
+        )
+      else ->
+        IllegalStateException("Evaluation submission failed ($context): ${e.localizedMessage ?: e.code}", e)
+    }
+
   suspend fun submitTeacherEvaluation(
     studentUid: String = requireUserId(),
     teacherId: String,
@@ -536,9 +630,12 @@ class StudentDashboardRepository(
     questionRatings: Map<String, Int>,
     comment: String,
   ): Result<TeacherEvaluation> = runCatching {
-    require(studentUid.isNotBlank()) { "Authenticated student UID is required." }
-    require(teacherId.isNotBlank()) { "Teacher ID is required." }
-    require(courseId.isNotBlank()) { "Course ID is required." }
+    val cleanStudentUid = studentUid.trim()
+    val cleanTeacherId = teacherId.trim()
+    val cleanCourseId = courseId.trim()
+    require(cleanStudentUid.isNotBlank()) { "Authenticated student UID is required." }
+    require(cleanTeacherId.isNotBlank()) { "Teacher ID is required." }
+    require(cleanCourseId.isNotBlank()) { "Course ID is required." }
 
     val trimmedComment = comment.trim().take(1000)
     val (categoryRatings, overallScore) =
@@ -546,19 +643,19 @@ class StudentDashboardRepository(
         questionRatings
       )
 
-    val profileSnap = db.collection(COLLECTION_USERS).document(studentUid).get().await()
+    val profileSnap = db.collection(COLLECTION_USERS).document(cleanStudentUid).get().await()
     val profile =
       profileSnap.toObject(
         UserProfile::class.java,
         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-      ) ?: throw IllegalStateException("Student profile /users/$studentUid not found.")
+      ) ?: throw IllegalStateException("Student profile /users/$cleanStudentUid not found.")
 
     if (!profile.isActive || profile.role != UserProfile.ROLE_STUDENT) {
       throw SecurityException("Only active students can submit teacher evaluations.")
     }
     if (auth.currentUser?.isEmailVerified != true) {
       throw SecurityException(
-        "Please verify your Wachemo University email address before submitting teacher evaluations."
+        "Please verify your email address before submitting teacher evaluations."
       )
     }
     if (!profile.isRegistrationApproved) {
@@ -568,9 +665,9 @@ class StudentDashboardRepository(
     }
 
     val course =
-      fetchCourseOrNull(courseId)
+      fetchCourseForSubmission(cleanCourseId)
         ?: throw SecurityException(
-          "Course '$courseId' was not found or is not eligible for your department, academic year, and semester."
+          "Course '$cleanCourseId' was not found or is not assigned to your department, year of study, and semester."
         )
     if (!course.isActive) {
       throw IllegalStateException("Course '${course.courseCode}' is not currently active.")
@@ -585,35 +682,50 @@ class StudentDashboardRepository(
         "Eligibility mismatch: course '${course.courseCode}' is assigned to ${CourseAssignmentOptions.formatYearLabel(course.yearOfStudy)} / ${CourseAssignmentOptions.resolveCourseSemesterLabel(course)}, which does not match your profile (${CourseAssignmentOptions.formatYearLabel(profile.yearOfStudy)} / ${CourseAssignmentOptions.normalizeSemesterLabel(profile.semester)})."
       )
     }
-    if (course.teacherId != teacherId) {
+    if (course.teacherId != cleanTeacherId) {
       throw IllegalArgumentException(
-        "Instructor mismatch: teacher '$teacherId' is not assigned to course '${course.courseCode}'."
+        "Instructor mismatch: teacher '$cleanTeacherId' is not assigned to course '${course.courseCode}'."
       )
     }
     val assignedTeacher =
-      fetchTeacherOrNull(teacherId)
-        ?: throw IllegalArgumentException("Assigned teacher '$teacherId' was not found.")
+      fetchTeacherForSubmission(cleanTeacherId)
+        ?: throw IllegalArgumentException("Assigned teacher '$cleanTeacherId' was not found.")
     if (!assignedTeacher.isActive) {
       throw IllegalStateException("Assigned teacher '${assignedTeacher.fullName}' is not currently active.")
     }
 
-    val activeSemester = fetchActiveSemesterOrNull()
-    if (activeSemester != null && !activeSemester.isEvaluationOpen) {
-      throw IllegalStateException("The evaluation window for ${activeSemester.name} is currently closed.")
+    val activeSemesters = fetchActiveSemesters()
+    val targetSemester = resolveSemesterForCourse(activeSemesters, course)
+    if (targetSemester != null && !targetSemester.isEvaluationOpen) {
+      throw IllegalStateException("The evaluation window for ${targetSemester.name} is currently closed.")
     }
 
-    val semesterId = course.semesterId.ifBlank { activeSemester?.id ?: "sem_current" }
-    val academicYear = course.academicYear.ifBlank { activeSemester?.academicYear ?: "2026/27" }
+    val semesterId =
+      course.semesterId.trim().ifBlank { targetSemester?.id?.trim().orEmpty().ifBlank { "sem_current" } }
+    val academicYear =
+      course.academicYear.trim().ifBlank { targetSemester?.academicYear?.trim().orEmpty().ifBlank { "2026/27" } }
+    val resolvedFacultyId = profile.facultyId.trim().ifBlank { assignedTeacher.facultyId.trim() }
+    val resolvedDepartmentId = profile.departmentId.trim()
+
+    require(resolvedFacultyId.length in 1..80) {
+      "Student faculty information is missing. Contact your administrator before submitting evaluations."
+    }
+    require(semesterId.length in 1..80) { "Course semester ID is invalid for evaluation submission." }
+    require(academicYear.length in 4..30) { "Course academic year is invalid for evaluation submission." }
+
     val evaluationId =
       TeacherEvaluation.buildCompositeId(
-        studentUid = studentUid,
-        teacherId = teacherId,
-        courseId = courseId,
+        studentUid = cleanStudentUid,
+        teacherId = cleanTeacherId,
+        courseId = cleanCourseId,
         semesterId = semesterId,
       )
+    require(evaluationId.length in 1..128 && evaluationId.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
+      "Evaluation identifier contains invalid characters or exceeds maximum length (128)."
+    }
 
     // Verify no duplicate evaluation exists for this student + teacher + course + semester
-    val existingEvaluations = fetchStudentEvaluations(studentUid)
+    val existingEvaluations = fetchStudentEvaluations(cleanStudentUid)
     if (existingEvaluations.any { it.evaluationId == evaluationId || it.id == evaluationId }) {
       throw IllegalStateException(
         "Duplicate evaluation prevented: you have already evaluated ${course.courseCode} for this semester."
@@ -624,11 +736,11 @@ class StudentDashboardRepository(
     val payload =
       mapOf(
         "evaluationId" to evaluationId,
-        "studentId" to studentUid,
-        "teacherId" to teacherId,
-        "courseId" to courseId,
-        "departmentId" to profile.departmentId,
-        "facultyId" to profile.facultyId,
+        "studentId" to cleanStudentUid,
+        "teacherId" to cleanTeacherId,
+        "courseId" to cleanCourseId,
+        "departmentId" to resolvedDepartmentId,
+        "facultyId" to resolvedFacultyId,
         "semesterId" to semesterId,
         "academicYear" to academicYear,
         "categoryRatings" to categoryRatings,
@@ -643,6 +755,9 @@ class StudentDashboardRepository(
       docRef.set(payload).await()
     } catch (e: CancellationException) {
       throw e
+    } catch (e: FirebaseFirestoreException) {
+      handleFirestoreError(e, OperationType.CREATE, docRef.path)
+      throw formatEvaluationFirestoreException(e, "${course.courseCode} / ${assignedTeacher.fullName}")
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.CREATE, docRef.path)
       throw e
@@ -651,11 +766,11 @@ class StudentDashboardRepository(
     TeacherEvaluation(
       id = evaluationId,
       evaluationId = evaluationId,
-      studentId = studentUid,
-      teacherId = teacherId,
-      courseId = courseId,
-      departmentId = profile.departmentId,
-      facultyId = profile.facultyId,
+      studentId = cleanStudentUid,
+      teacherId = cleanTeacherId,
+      courseId = cleanCourseId,
+      departmentId = resolvedDepartmentId,
+      facultyId = resolvedFacultyId,
       semesterId = semesterId,
       academicYear = academicYear,
       categoryRatings = categoryRatings,

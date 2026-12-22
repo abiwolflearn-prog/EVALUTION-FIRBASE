@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import com.example.base.FirestoreEmulatorTestBase
 import com.example.data.model.TeacherEvaluation
+import com.example.data.model.UserProfile
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.util.UUID
@@ -333,6 +334,113 @@ class StudentDashboardRepositoryRuleTest : FirestoreEmulatorTestBase() {
       assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, fsEx.code)
     }
   }
+
+  @Test
+  fun `3 evaluation submission matches course semester over closed active semester normalizes semester and prevents duplicates`() =
+    runBlocking {
+      val s = UUID.randomUUID().toString().take(6)
+      val facId = "fac_ev_$s"
+      val deptId = "dep_ev_$s"
+      val closedSemId = "sem_closed_$s"
+      val openSemId = "sem_open_$s"
+      val teacherId = "tch_ev_$s"
+      val otherTeacherId = "tch_other_$s"
+      val courseId = "crs_ev_$s"
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val adminRepo = AdminManagementRepository(firestore, auth)
+      val userRepo = UserProfileRepository(firestore, auth)
+      val dashboardRepo = StudentDashboardRepository(firestore, auth)
+
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.upsertFaculty(facId, "Engineering", "CET").getOrThrow()
+        adminRepo.upsertDepartment(deptId, "Software Engineering", facId, "SE").getOrThrow()
+        // Closed active semester inserted first to ensure submitTeacherEvaluation matches course.semesterId
+        adminRepo.upsertSemester(closedSemId, "Semester 2", "2025/26", isActive = true, isEvaluationOpen = false).getOrThrow()
+        adminRepo.upsertSemester(openSemId, "Semester 1", "2026/27", isActive = true, isEvaluationOpen = true).getOrThrow()
+        adminRepo.upsertTeacher(teacherId, "Dr. Open Sem", "open.$s@wcu.edu.et", facId, deptId, "SE", actorRole = UserProfile.ROLE_SUPER_ADMIN).getOrThrow()
+        adminRepo.upsertTeacher(otherTeacherId, "Dr. Unassigned", "unass.$s@wcu.edu.et", facId, deptId, "AI", actorRole = UserProfile.ROLE_SUPER_ADMIN).getOrThrow()
+        adminRepo.upsertCourse(
+          courseId = courseId,
+          courseCode = "SEng311",
+          courseName = "Quality Assurance",
+          teacherId = teacherId,
+          departmentId = deptId,
+          semesterId = openSemId,
+          academicYear = "2026/27",
+          isActive = true,
+          actorRole = UserProfile.ROLE_SUPER_ADMIN,
+          yearOfStudy = 3,
+          semester = "Semester 1",
+        ).getOrThrow()
+      }
+
+      val studentEmail = "stu_ev_$s@gmail.com"
+      val studentUid = signInVerifiedTestUser(studentEmail)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        userRepo.createStudentProfile(
+          fullName = "Gmail Student",
+          email = studentEmail,
+          studentId = "WCU/8801/16",
+          facultyId = facId,
+          departmentId = deptId,
+          yearOfStudy = 3,
+          academicYear = "2026/27",
+          semester = "semester i",
+        ).getOrThrow()
+      }
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val superAdminRecord = checkNotNull(userRepo.resolveAdminAccountRecord().getOrThrow())
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.reviewStudentAcademicRegistration(studentUid, approve = true, adminRecord = superAdminRecord).getOrThrow()
+      }
+
+      signInVerifiedTestUser(studentEmail)
+      val ratings = (1..18).associate { "q_$it" to 4 }
+
+      // Unassigned teacher must fail clearly
+      val wrongTeacher =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          dashboardRepo.submitTeacherEvaluation(
+            studentUid = studentUid,
+            teacherId = otherTeacherId,
+            courseId = courseId,
+            questionRatings = ratings,
+            comment = "Wrong teacher",
+          )
+        }
+      assertTrue(wrongTeacher.isFailure)
+      assertTrue(wrongTeacher.exceptionOrNull()?.message.orEmpty().contains("not assigned", ignoreCase = true))
+
+      // Valid submission succeeds even though an unrelated active semester is closed and student semester is lowercase
+      val submitted =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          dashboardRepo.submitTeacherEvaluation(
+            studentUid = studentUid,
+            teacherId = teacherId,
+            courseId = courseId,
+            questionRatings = ratings,
+            comment = "Great course delivery",
+          ).getOrThrow()
+        }
+      assertEquals(openSemId, submitted.semesterId)
+      assertEquals(courseId, submitted.courseId)
+
+      // Duplicate submission fails with clear message
+      val duplicate =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          dashboardRepo.submitTeacherEvaluation(
+            studentUid = studentUid,
+            teacherId = teacherId,
+            courseId = courseId,
+            questionRatings = ratings,
+            comment = "Duplicate attempt",
+          )
+        }
+      assertTrue(duplicate.isFailure)
+      assertTrue(duplicate.exceptionOrNull()?.message.orEmpty().contains("Duplicate", ignoreCase = true))
+    }
 
   private companion object {
     const val DEFAULT_TIMEOUT_MS = 5000L

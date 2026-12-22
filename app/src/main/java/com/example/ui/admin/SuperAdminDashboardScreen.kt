@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -94,6 +95,8 @@ import com.example.R
 import com.example.WcuUniversityBanner
 import com.example.data.export.EvaluationReportExporter
 import com.example.data.model.AdminAccountRecord
+import com.example.data.model.Department
+import com.example.data.model.Faculty
 import com.example.data.model.SuperAdminDashboardSummary
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuAcademicCatalogFallback
@@ -144,6 +147,11 @@ fun SuperAdminDashboardScreen(
   var pendingStatusToggleAdmin by remember { mutableStateOf<AdminAccountRecord?>(null) }
   // Reassign department dialog state
   var pendingReassignAdmin by remember { mutableStateOf<AdminAccountRecord?>(null) }
+  // Delete confirmation dialog states
+  var pendingDeleteAdmin by remember { mutableStateOf<AdminAccountRecord?>(null) }
+  var pendingDeleteFaculty by remember { mutableStateOf<Faculty?>(null) }
+  var pendingDeleteDepartment by remember { mutableStateOf<Department?>(null) }
+  var pendingDeleteStudent by remember { mutableStateOf<UserProfile?>(null) }
 
   if (currentSection != SuperAdminSection.DASHBOARD) {
     BackHandler { currentSection = SuperAdminSection.DASHBOARD }
@@ -211,6 +219,78 @@ fun SuperAdminDashboardScreen(
         TextButton(onClick = { pendingStatusToggleAdmin = null }) {
           Text("Cancel")
         }
+      },
+    )
+  }
+
+  pendingDeleteAdmin?.let { targetAdmin ->
+    ConfirmDeleteDialog(
+      title = "Delete Department Admin",
+      recordName = "${targetAdmin.fullName.ifBlank { targetAdmin.email }} (${targetAdmin.email})",
+      recordType = "Department Admin",
+      impactMessage = "This permanently removes the /admins/${targetAdmin.uid} authorization record, immediately revoking all Firestore admin access and blocking admin login. Without Cloud Functions/Admin SDK, the Firebase Authentication user credential is not deleted automatically and must be removed in Firebase Console if needed.",
+      confirmLabel = "Delete Admin",
+      isMutating = isMutating,
+      confirmTestTag = "confirm_delete_admin_button",
+      reasonTestTag = "delete_admin_reason_input",
+      onDismiss = { pendingDeleteAdmin = null },
+      onConfirm = { reason ->
+        viewModel.deleteDepartmentAdmin(targetAdmin, reason, profile)
+        pendingDeleteAdmin = null
+      },
+    )
+  }
+
+  pendingDeleteFaculty?.let { targetFaculty ->
+    ConfirmDeleteDialog(
+      title = "Delete Faculty",
+      recordName = "${targetFaculty.name} (${targetFaculty.id})",
+      recordType = "Faculty",
+      impactMessage = "Deletion is permanent ONLY when no related departments, students, teachers, administrators, or evaluations reference this faculty. Dependent records are never cascade-deleted; deletion will be blocked if any exist.",
+      confirmLabel = "Delete Faculty",
+      isMutating = isMutating,
+      confirmTestTag = "confirm_delete_faculty_button",
+      reasonTestTag = "delete_faculty_reason_input",
+      onDismiss = { pendingDeleteFaculty = null },
+      onConfirm = { reason ->
+        viewModel.deleteFaculty(targetFaculty, reason, profile)
+        pendingDeleteFaculty = null
+      },
+    )
+  }
+
+  pendingDeleteDepartment?.let { targetDept ->
+    ConfirmDeleteDialog(
+      title = "Delete Department",
+      recordName = "${targetDept.name} (${targetDept.id})",
+      recordType = "Department",
+      impactMessage = "Deletion is permanent ONLY when no students, teachers, courses, administrators, or evaluations reference this department. Dependent records are never cascade-deleted; deletion will be blocked if any exist.",
+      confirmLabel = "Delete Department",
+      isMutating = isMutating,
+      confirmTestTag = "confirm_delete_department_button",
+      reasonTestTag = "delete_department_reason_input",
+      onDismiss = { pendingDeleteDepartment = null },
+      onConfirm = { reason ->
+        viewModel.deleteDepartment(targetDept, reason, profile)
+        pendingDeleteDepartment = null
+      },
+    )
+  }
+
+  pendingDeleteStudent?.let { targetStudent ->
+    ConfirmDeleteDialog(
+      title = "Delete or Archive Student",
+      recordName = "${targetStudent.fullName} (${targetStudent.studentId} • ${targetStudent.email})",
+      recordType = "Student",
+      impactMessage = "If this student has submitted evaluations, their profile will be safely archived (deactivated) so evaluation history remains intact. If they have no evaluations, their Firestore profile will be permanently deleted. Without Cloud Functions/Admin SDK, the Firebase Auth login credential requires removal in Firebase Console.",
+      confirmLabel = "Delete / Archive",
+      isMutating = isMutating,
+      confirmTestTag = "super_admin_confirm_delete_student_button",
+      reasonTestTag = "super_admin_delete_student_reason_input",
+      onDismiss = { pendingDeleteStudent = null },
+      onConfirm = { reason ->
+        viewModel.deleteStudentAsSuperAdmin(targetStudent, reason, profile, adminRecord)
+        pendingDeleteStudent = null
       },
     )
   }
@@ -490,6 +570,7 @@ fun SuperAdminDashboardScreen(
                     },
                     onToggleAdminStatus = { target -> pendingStatusToggleAdmin = target },
                     onReassignAdmin = { target -> pendingReassignAdmin = target },
+                    onDeleteAdmin = { target -> pendingDeleteAdmin = target },
                   )
                 }
               }
@@ -502,6 +583,7 @@ fun SuperAdminDashboardScreen(
                     onSaveFaculty = { id, name, desc ->
                       viewModel.saveFaculty(id, name, desc, true, profile)
                     },
+                    onDeleteFaculty = { target -> pendingDeleteFaculty = target },
                   )
                 }
               }
@@ -514,6 +596,7 @@ fun SuperAdminDashboardScreen(
                     onSaveDepartment = { id, name, facId, desc ->
                       viewModel.saveDepartment(id, name, facId, desc, true, profile)
                     },
+                    onDeleteDepartment = { target -> pendingDeleteDepartment = target },
                   )
                 }
               }
@@ -656,11 +739,20 @@ fun SuperAdminDashboardScreen(
                                   color = MaterialTheme.colorScheme.error,
                                 )
                               }
-                              Row(
+                              if (!student.isActive) {
+                                Text(
+                                  text = "ARCHIVED / INACTIVE (Evaluation history preserved)",
+                                  style = MaterialTheme.typography.labelSmall,
+                                  color = MaterialTheme.colorScheme.error,
+                                  fontWeight = FontWeight.SemiBold,
+                                )
+                              }
+                              FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                               ) {
-                                if (!student.isRegistrationApproved) {
+                                if (!student.isRegistrationApproved && student.isActive) {
                                   Button(
                                     onClick = {
                                       viewModel.reviewStudentRegistrationAsSuperAdmin(
@@ -671,25 +763,33 @@ fun SuperAdminDashboardScreen(
                                       )
                                     },
                                     enabled = !isMutating,
-                                    modifier = Modifier
-                                      .weight(1f)
-                                      .testTag("super_admin_approve_student_${student.uid}"),
+                                    modifier = Modifier.testTag("super_admin_approve_student_${student.uid}"),
                                   ) {
                                     Text("Approve")
                                   }
                                 }
-                                if (!student.isRegistrationRejected) {
+                                if (!student.isRegistrationRejected && student.isActive) {
                                   OutlinedButton(
                                     onClick = {
                                       rejectionReasonInput = ""
                                       rejectingStudent = student
                                     },
                                     enabled = !isMutating,
-                                    modifier = Modifier
-                                      .weight(1f)
-                                      .testTag("super_admin_reject_student_${student.uid}"),
+                                    modifier = Modifier.testTag("super_admin_reject_student_${student.uid}"),
                                   ) {
                                     Text("Reject")
+                                  }
+                                }
+                                if (student.isActive) {
+                                  OutlinedButton(
+                                    onClick = { pendingDeleteStudent = student },
+                                    enabled = !isMutating,
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                      contentColor = MaterialTheme.colorScheme.error,
+                                    ),
+                                    modifier = Modifier.testTag("super_admin_delete_student_${student.uid}"),
+                                  ) {
+                                    Text("Delete")
                                   }
                                 }
                               }
@@ -1385,6 +1485,7 @@ private fun SuperAdminManageAdminsSection(
   onCreateDepartmentAdmin: (String, String, String, String, () -> Unit) -> Unit,
   onToggleAdminStatus: (AdminAccountRecord) -> Unit,
   onReassignAdmin: (AdminAccountRecord) -> Unit,
+  onDeleteAdmin: (AdminAccountRecord) -> Unit,
 ) {
   val faculties =
     summary.faculties.ifEmpty {
@@ -1747,7 +1848,10 @@ private fun SuperAdminManageAdminsSection(
                 }
 
                 if (adminItem.role == UserProfile.ROLE_DEPARTMENT_ADMIN && adminItem.uid != summary.adminProfile.uid) {
-                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
                     OutlinedButton(
                       onClick = { onToggleAdminStatus(adminItem) },
                       enabled = !isMutating,
@@ -1761,6 +1865,16 @@ private fun SuperAdminManageAdminsSection(
                       modifier = Modifier.testTag("reassign_admin_dept_${adminItem.uid}"),
                     ) {
                       Text("Change Department")
+                    }
+                    OutlinedButton(
+                      onClick = { onDeleteAdmin(adminItem) },
+                      enabled = !isMutating,
+                      colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                      ),
+                      modifier = Modifier.testTag("delete_admin_${adminItem.uid}"),
+                    ) {
+                      Text("Delete")
                     }
                   }
                 } else if (adminItem.role == UserProfile.ROLE_SUPER_ADMIN) {
@@ -1846,6 +1960,7 @@ private fun SuperAdminFacultiesSection(
   summary: SuperAdminDashboardSummary,
   isMutating: Boolean,
   onSaveFaculty: (String, String, String) -> Unit,
+  onDeleteFaculty: (Faculty) -> Unit,
 ) {
   var idInput by rememberSaveable { mutableStateOf("") }
   var nameInput by rememberSaveable { mutableStateOf("") }
@@ -1912,9 +2027,27 @@ private fun SuperAdminFacultiesSection(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-              Text(fac.name, fontWeight = FontWeight.Bold)
-              Text("ID: ${fac.id} • Active: ${fac.isActive}", style = MaterialTheme.typography.bodySmall)
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(fac.name, fontWeight = FontWeight.Bold)
+                Text("ID: ${fac.id} • Active: ${fac.isActive}", style = MaterialTheme.typography.bodySmall)
+              }
+              OutlinedButton(
+                onClick = { onDeleteFaculty(fac) },
+                enabled = !isMutating,
+                colors = ButtonDefaults.outlinedButtonColors(
+                  contentColor = MaterialTheme.colorScheme.error,
+                ),
+                modifier = Modifier.testTag("super_admin_delete_faculty_${fac.id}"),
+              ) {
+                Text("Delete")
+              }
             }
           }
         }
@@ -1928,6 +2061,7 @@ private fun SuperAdminDepartmentsSection(
   summary: SuperAdminDashboardSummary,
   isMutating: Boolean,
   onSaveDepartment: (String, String, String, String) -> Unit,
+  onDeleteDepartment: (Department) -> Unit,
 ) {
   var idInput by rememberSaveable { mutableStateOf("") }
   var nameInput by rememberSaveable { mutableStateOf("") }
@@ -2004,16 +2138,95 @@ private fun SuperAdminDepartmentsSection(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-              Text(dept.name, fontWeight = FontWeight.Bold)
-              Text(
-                "ID: ${dept.id} • Faculty: ${dept.facultyId} • Active: ${dept.isActive}",
-                style = MaterialTheme.typography.bodySmall,
-              )
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(dept.name, fontWeight = FontWeight.Bold)
+                Text(
+                  "ID: ${dept.id} • Faculty: ${dept.facultyId} • Active: ${dept.isActive}",
+                  style = MaterialTheme.typography.bodySmall,
+                )
+              }
+              OutlinedButton(
+                onClick = { onDeleteDepartment(dept) },
+                enabled = !isMutating,
+                colors = ButtonDefaults.outlinedButtonColors(
+                  contentColor = MaterialTheme.colorScheme.error,
+                ),
+                modifier = Modifier.testTag("super_admin_delete_department_${dept.id}"),
+              ) {
+                Text("Delete")
+              }
             }
           }
         }
       }
     }
   }
+}
+
+@Composable
+internal fun ConfirmDeleteDialog(
+  title: String,
+  recordName: String,
+  recordType: String,
+  impactMessage: String,
+  confirmLabel: String = "Confirm Delete",
+  isMutating: Boolean = false,
+  confirmTestTag: String,
+  reasonTestTag: String,
+  onDismiss: () -> Unit,
+  onConfirm: (String) -> Unit,
+) {
+  var reasonInput by rememberSaveable(title, recordName) { mutableStateOf("") }
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(title) },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+          text = "$recordType: $recordName",
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.Bold,
+        )
+        Text(
+          text = impactMessage,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedTextField(
+          value = reasonInput,
+          onValueChange = { reasonInput = it },
+          label = { Text("Reason (optional)") },
+          placeholder = { Text("Enter audit reason...") },
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag(reasonTestTag),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onConfirm(reasonInput.trim()) },
+        enabled = !isMutating,
+        colors = ButtonDefaults.buttonColors(
+          containerColor = MaterialTheme.colorScheme.error,
+          contentColor = MaterialTheme.colorScheme.onError,
+        ),
+        modifier = Modifier.testTag(confirmTestTag),
+      ) {
+        Text(confirmLabel)
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) {
+        Text("Cancel")
+      }
+    },
+  )
 }

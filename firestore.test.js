@@ -1248,6 +1248,413 @@ test('27. /system_config bootstrap lock is strictly denied to all client access 
   await assertFails(unauthDb.collection('system_config').doc('super_admin_bootstrap').get());
 });
 
+test('28. Super Admin sees students across departments; Department Admin sees only assigned department students', async () => {
+  const DEPT_ADMIN_SE_UID = 'dept_admin_se_vis_28';
+  const STU_SE_APPROVED = 'stu_se_app_28';
+  const STU_SE_PENDING = 'stu_se_pen_28';
+  const STU_CS_APPROVED = 'stu_cs_app_28';
 
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('faculties').doc('fac_eng_tech').set({
+      id: 'fac_eng_tech', name: 'Engineering', description: 'CET', isActive: true,
+    });
+    await db.collection('departments').doc('dep_se').set({
+      id: 'dep_se', name: 'Software Engineering', facultyId: 'fac_eng_tech', description: 'SE', isActive: true,
+    });
+    await db.collection('departments').doc('dep_cs').set({
+      id: 'dep_cs', name: 'Computer Science', facultyId: 'fac_eng_tech', description: 'CS', isActive: true,
+    });
+    await db.collection('admins').doc(ADMIN_UID).set({
+      uid: ADMIN_UID, fullName: 'Super Admin', email: 'super@wcu.edu.et', role: 'super_admin',
+      isActive: true, createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000), updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_SE_UID).set({
+      uid: DEPT_ADMIN_SE_UID, fullName: 'SE Head', email: 'head.se@wcu.edu.et', role: 'department_admin',
+      facultyId: 'fac_eng_tech', departmentId: 'dep_se', isActive: true, createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 2000), updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('users').doc(STU_SE_APPROVED).set(
+      validStudentPayload(STU_SE_APPROVED, { departmentId: 'dep_se', registrationStatus: 'APPROVED' })
+    );
+    await db.collection('users').doc(STU_SE_PENDING).set(
+      validStudentPayload(STU_SE_PENDING, { email: 'pending.se@gmail.com', departmentId: 'dep_se', registrationStatus: 'PENDING' })
+    );
+    await db.collection('users').doc(STU_CS_APPROVED).set(
+      validStudentPayload(STU_CS_APPROVED, { email: 'cs@wcu.edu.et', departmentId: 'dep_cs', registrationStatus: 'APPROVED' })
+    );
+  });
 
+  const superAdminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const seAdminDb = testEnv.authenticatedContext(DEPT_ADMIN_SE_UID).firestore();
+
+  const superSnap = await assertSucceeds(superAdminDb.collection('users').get());
+  if (superSnap.size !== 3) throw new Error(`Expected Super Admin to see 3 students, got ${superSnap.size}`);
+
+  const seSnap = await assertSucceeds(
+    seAdminDb.collection('users').where('departmentId', '==', 'dep_se').where('role', '==', 'student').get()
+  );
+  if (seSnap.size !== 2) throw new Error(`Expected SE Department Admin to see 2 SE students, got ${seSnap.size}`);
+
+  await assertFails(
+    seAdminDb.collection('users').where('departmentId', '==', 'dep_cs').where('role', '==', 'student').get()
+  );
+  await assertFails(seAdminDb.collection('users').get());
+});
+
+test('29. Evaluation rules accept normalized semester formats while blocking unassigned, wrong-semester, unauthorized, and duplicate submissions', async () => {
+  const STU_LOWER = 'stu_lower_29';
+  const STU_SUFFIX = 'stu_suffix_29';
+  const STU_WRONG_SEM = 'stu_sem2_29';
+  const STU_UNAPPROVED = 'stu_unapp_29';
+  const TCH_ASSIGNED = 'tch_ass_29';
+  const TCH_UNASSIGNED = 'tch_unass_29';
+  const CRS_OK = 'crs_ok_29';
+  const CRS_LEGACY_SEM = 'crs_legacy_29';
+  const SEM_ID = 'sem_2026_1';
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('teachers').doc(TCH_ASSIGNED).set({
+      id: TCH_ASSIGNED, fullName: 'Dr Assigned', email: 'ass@wcu.edu.et', profileImage: '',
+      facultyId: 'fac_eng_tech', departmentId: 'dep_se', specialization: 'SE', isActive: true,
+    });
+    await db.collection('teachers').doc(TCH_UNASSIGNED).set({
+      id: TCH_UNASSIGNED, fullName: 'Dr Other', email: 'other@wcu.edu.et', profileImage: '',
+      facultyId: 'fac_eng_tech', departmentId: 'dep_se', specialization: 'Other', isActive: true,
+    });
+    await db.collection('courses').doc(CRS_OK).set({
+      id: CRS_OK, courseCode: 'SE301', courseName: 'Software Design', teacherId: TCH_ASSIGNED,
+      departmentId: 'dep_se', semesterId: SEM_ID, academicYear: '2026/27',
+      yearOfStudy: 3, semester: 'Semester 1', isActive: true,
+    });
+    await db.collection('courses').doc(CRS_LEGACY_SEM).set({
+      id: CRS_LEGACY_SEM, courseCode: 'SE302', courseName: 'Legacy Course', teacherId: TCH_ASSIGNED,
+      departmentId: 'dep_se', semesterId: SEM_ID, academicYear: '2026/27',
+      yearOfStudy: 3, semester: 'semester 1', isActive: true,
+    });
+    await db.collection('users').doc(STU_LOWER).set(
+      validStudentPayload(STU_LOWER, { semester: ' semester i ', registrationStatus: 'APPROVED' })
+    );
+    await db.collection('users').doc(STU_SUFFIX).set(
+      validStudentPayload(STU_SUFFIX, { email: 'suf@gmail.com', semester: 'sem_2026_1', registrationStatus: 'APPROVED' })
+    );
+    await db.collection('users').doc(STU_WRONG_SEM).set(
+      validStudentPayload(STU_WRONG_SEM, { email: 'sem2@wcu.edu.et', semester: 'Semester II', registrationStatus: 'APPROVED' })
+    );
+    await db.collection('users').doc(STU_UNAPPROVED).set(
+      validStudentPayload(STU_UNAPPROVED, { email: 'unapp@wcu.edu.et', semester: 'Semester I', registrationStatus: 'PENDING' })
+    );
+  });
+
+  const makeEval = (studentId, teacherId, courseId) => {
+    const evaluationId = `${studentId}_${teacherId}_${courseId}_${SEM_ID}`;
+    const q = {};
+    for (let i = 1; i <= 18; i++) q[`q_${i}`] = 4;
+    const c = {};
+    for (let i = 1; i <= 6; i++) c[`cat_${i}`] = 4.0;
+    return {
+      evaluationId,
+      studentId,
+      teacherId,
+      courseId,
+      departmentId: 'dep_se',
+      facultyId: 'fac_eng_tech',
+      semesterId: SEM_ID,
+      academicYear: '2026/27',
+      categoryRatings: c,
+      questionRatings: q,
+      overallScore: 4.0,
+      comment: 'Solid teaching',
+      submittedAt: new Date(Date.now() - 1000),
+      status: 'submitted',
+    };
+  };
+
+  const lowerDb = testEnv.authenticatedContext(STU_LOWER, { email: 'abebe.kebede@wcu.edu.et', email_verified: true }).firestore();
+  const suffixDb = testEnv.authenticatedContext(STU_SUFFIX, { email: 'suf@gmail.com', email_verified: true }).firestore();
+  const sem2Db = testEnv.authenticatedContext(STU_WRONG_SEM, { email: 'sem2@wcu.edu.et', email_verified: true }).firestore();
+  const unappDb = testEnv.authenticatedContext(STU_UNAPPROVED, { email: 'unapp@wcu.edu.et', email_verified: true }).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // Valid normalized student semesters and legacy lowercase course semester succeed
+  await assertSucceeds(lowerDb.collection('courses').doc(CRS_OK).get());
+  await assertSucceeds(lowerDb.collection('courses').doc(CRS_LEGACY_SEM).get());
+  const okEval = makeEval(STU_LOWER, TCH_ASSIGNED, CRS_OK);
+  await assertSucceeds(lowerDb.collection('evaluations').doc(okEval.evaluationId).set(okEval));
+  const legacyEval = makeEval(STU_LOWER, TCH_ASSIGNED, CRS_LEGACY_SEM);
+  await assertSucceeds(lowerDb.collection('evaluations').doc(legacyEval.evaluationId).set(legacyEval));
+  const suffixEval = makeEval(STU_SUFFIX, TCH_ASSIGNED, CRS_OK);
+  await assertSucceeds(suffixDb.collection('evaluations').doc(suffixEval.evaluationId).set(suffixEval));
+
+  // Duplicate submission strictly rejected
+  await assertFails(lowerDb.collection('evaluations').doc(okEval.evaluationId).set(okEval));
+
+  // Unassigned teacher rejected
+  const badTeacherEval = makeEval(STU_LOWER, TCH_UNASSIGNED, CRS_OK);
+  await assertFails(lowerDb.collection('evaluations').doc(badTeacherEval.evaluationId).set(badTeacherEval));
+
+  // Wrong semester rejected
+  const wrongSemEval = makeEval(STU_WRONG_SEM, TCH_ASSIGNED, CRS_OK);
+  await assertFails(sem2Db.collection('evaluations').doc(wrongSemEval.evaluationId).set(wrongSemEval));
+
+  // Unapproved student and unauthenticated user rejected
+  const unappEval = makeEval(STU_UNAPPROVED, TCH_ASSIGNED, CRS_OK);
+  await assertFails(unappDb.collection('evaluations').doc(unappEval.evaluationId).set(unappEval));
+  await assertFails(unauthDb.collection('evaluations').doc(unappEval.evaluationId).set(unappEval));
+});
+
+test('30. Role-scoped student delete & archive rules enforce department scope and preserve evaluations & audit logs', async () => {
+  const DEPT_ADMIN_SE_UID = 'del_dept_se_001';
+  const DEPT_ADMIN_CS_UID = 'del_dept_cs_001';
+  const STU_SE_DEL = 'del_stu_se_001';
+  const STU_SE_ARCH = 'del_stu_se_002';
+  const STU_CS = 'del_stu_cs_001';
+  const STU_SUP_DEL = 'del_stu_sup_001';
+  const EVAL_ID = 'del_eval_001';
+  const AUDIT_ID = 'del_audit_001';
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      fullName: 'Primary Super Admin',
+      email: 'super@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_SE_UID).set({
+      uid: DEPT_ADMIN_SE_UID,
+      fullName: 'SE Admin',
+      email: 'se.del@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_CS_UID).set({
+      uid: DEPT_ADMIN_CS_UID,
+      fullName: 'CS Admin',
+      email: 'cs.del@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_cs',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('users').doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      fullName: 'Super Profile',
+      email: 'super@wcu.edu.et',
+      studentId: '',
+      role: 'super_admin',
+      facultyId: '',
+      departmentId: '',
+      yearOfStudy: 1,
+      isActive: true,
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('users').doc(STU_SE_DEL).set(
+      validStudentPayload(STU_SE_DEL, { departmentId: 'dep_se', registrationStatus: 'APPROVED' })
+    );
+    await db.collection('users').doc(STU_SE_ARCH).set(
+      validStudentPayload(STU_SE_ARCH, { departmentId: 'dep_se', registrationStatus: 'APPROVED', isActive: true })
+    );
+    await db.collection('users').doc(STU_CS).set(
+      validStudentPayload(STU_CS, { departmentId: 'dep_cs', registrationStatus: 'APPROVED' })
+    );
+    await db.collection('users').doc(STU_SUP_DEL).set(
+      validStudentPayload(STU_SUP_DEL, { departmentId: 'dep_cs', registrationStatus: 'APPROVED' })
+    );
+    await db.collection('evaluations').doc(EVAL_ID).set({
+      evaluationId: EVAL_ID,
+      studentId: STU_SE_ARCH,
+      teacherId: 'tch_1',
+      courseId: 'crs_1',
+      departmentId: 'dep_se',
+      facultyId: 'fac_eng_tech',
+      semesterId: 'sem_1',
+      academicYear: '2026/27',
+      overallScore: 4.5,
+      status: 'submitted',
+      submittedAt: new Date(Date.now() - 1000),
+    });
+    await db.collection('audit_logs').doc(AUDIT_ID).set({
+      id: AUDIT_ID,
+      actorUid: ADMIN_UID,
+      actorRole: 'super_admin',
+      assignedDepartmentId: '',
+      action: 'TEST_SEED',
+      targetCollection: 'users',
+      targetDocumentId: STU_SE_ARCH,
+      timestamp: new Date(Date.now() - 1000),
+    });
+  });
+
+  const superDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const seDb = testEnv.authenticatedContext(DEPT_ADMIN_SE_UID).firestore();
+  const csDb = testEnv.authenticatedContext(DEPT_ADMIN_CS_UID).firestore();
+  const stuDb = testEnv.authenticatedContext(STU_CS).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // Unauthorized & cross-department student deletes fail
+  await assertFails(unauthDb.collection('users').doc(STU_SE_DEL).delete());
+  await assertFails(stuDb.collection('users').doc(STU_SE_DEL).delete());
+  await assertFails(csDb.collection('users').doc(STU_SE_DEL).delete());
+  await assertFails(seDb.collection('users').doc(STU_CS).delete());
+
+  // Neither Super Admin nor Dept Admin can delete a non-student user doc from /users
+  await assertFails(superDb.collection('users').doc(ADMIN_UID).delete());
+  await assertFails(seDb.collection('users').doc(ADMIN_UID).delete());
+
+  // Dept Admin CAN delete own-department student
+  await assertSucceeds(seDb.collection('users').doc(STU_SE_DEL).delete());
+
+  // Super Admin CAN delete eligible student across departments
+  await assertSucceeds(superDb.collection('users').doc(STU_SUP_DEL).delete());
+
+  // Dept Admin CANNOT archive cross-department student
+  await assertFails(
+    csDb.collection('users').doc(STU_SE_ARCH).update({
+      isActive: false,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Dept Admin CANNOT change other fields while archiving
+  await assertFails(
+    seDb.collection('users').doc(STU_SE_ARCH).update({
+      isActive: false,
+      registrationStatus: 'REJECTED',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Dept Admin CAN archive (deactivate-only) own-department student
+  await assertSucceeds(
+    seDb.collection('users').doc(STU_SE_ARCH).update({
+      isActive: false,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Dept Admin CANNOT reactivate an archived student
+  await assertFails(
+    seDb.collection('users').doc(STU_SE_ARCH).update({
+      isActive: true,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Evaluations and audit logs remain strictly immutable
+  await assertFails(superDb.collection('evaluations').doc(EVAL_ID).delete());
+  await assertFails(seDb.collection('evaluations').doc(EVAL_ID).delete());
+  await assertFails(superDb.collection('audit_logs').doc(AUDIT_ID).delete());
+});
+
+test('31. Admin, Faculty, and Department deletion rules protect Super Admins and enforce role-only access', async () => {
+  const SECOND_SUPER_UID = 'del_super_002';
+  const DEPT_ADMIN_SE_UID = 'del_dept_se_002';
+  const DEPT_ADMIN_OTHER_UID = 'del_dept_cs_002';
+  const EMPTY_FAC = 'fac_empty_001';
+  const EMPTY_DEPT = 'dep_empty_001';
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      fullName: 'Primary Super Admin',
+      email: 'super1@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(SECOND_SUPER_UID).set({
+      uid: SECOND_SUPER_UID,
+      fullName: 'Secondary Super Admin',
+      email: 'super2@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_SE_UID).set({
+      uid: DEPT_ADMIN_SE_UID,
+      fullName: 'SE Admin',
+      email: 'se2@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_OTHER_UID).set({
+      uid: DEPT_ADMIN_OTHER_UID,
+      fullName: 'CS Admin',
+      email: 'cs2@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_cs',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('faculties').doc(EMPTY_FAC).set({
+      id: EMPTY_FAC,
+      name: 'Temporary Faculty',
+      description: 'Empty',
+      isActive: true,
+    });
+    await db.collection('departments').doc(EMPTY_DEPT).set({
+      id: EMPTY_DEPT,
+      name: 'Temporary Department',
+      facultyId: EMPTY_FAC,
+      description: 'Empty',
+      isActive: true,
+    });
+  });
+
+  const superDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const seDb = testEnv.authenticatedContext(DEPT_ADMIN_SE_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // Super Admin CANNOT delete self or another Super Admin (last active Super Admin protection)
+  await assertFails(superDb.collection('admins').doc(ADMIN_UID).delete());
+  await assertFails(superDb.collection('admins').doc(SECOND_SUPER_UID).delete());
+
+  // Dept Admin CANNOT delete Super Admin or any Department Admin
+  await assertFails(seDb.collection('admins').doc(ADMIN_UID).delete());
+  await assertFails(seDb.collection('admins').doc(DEPT_ADMIN_OTHER_UID).delete());
+  await assertFails(seDb.collection('admins').doc(DEPT_ADMIN_SE_UID).delete());
+
+  // Unauthorized user CANNOT delete admin, faculty, or department
+  await assertFails(unauthDb.collection('admins').doc(DEPT_ADMIN_OTHER_UID).delete());
+  await assertFails(unauthDb.collection('departments').doc(EMPTY_DEPT).delete());
+  await assertFails(unauthDb.collection('faculties').doc(EMPTY_FAC).delete());
+
+  // Dept Admin CANNOT delete faculty or department
+  await assertFails(seDb.collection('departments').doc(EMPTY_DEPT).delete());
+  await assertFails(seDb.collection('faculties').doc(EMPTY_FAC).delete());
+
+  // Super Admin CAN delete eligible Department Admin, empty department, and empty faculty
+  await assertSucceeds(superDb.collection('admins').doc(DEPT_ADMIN_OTHER_UID).delete());
+  await assertSucceeds(superDb.collection('departments').doc(EMPTY_DEPT).delete());
+  await assertSucceeds(superDb.collection('faculties').doc(EMPTY_FAC).delete());
+});
 

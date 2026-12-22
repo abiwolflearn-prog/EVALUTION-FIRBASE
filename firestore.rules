@@ -162,6 +162,18 @@ service cloud.firestore {
         ]);
     }
 
+    function isDeptAdminStudentArchive(inData, exData) {
+      return exData.role == 'student' &&
+        inData.role == exData.role &&
+        inData.departmentId == exData.departmentId &&
+        inData.facultyId == exData.facultyId &&
+        exData.isActive == true &&
+        inData.isActive == false &&
+        inData.diff(exData).affectedKeys().hasOnly([
+          'isActive', 'updatedAt'
+        ]);
+    }
+
     // 3. Schema Validation Blueprints
     function isValidUserProfile(data) {
       return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
@@ -273,11 +285,15 @@ service cloud.firestore {
              get(/databases/$(database)/documents/teachers/$(teacherId)).data.departmentId == deptId;
     }
 
+    function canonicalSemesterLabel(raw) {
+      return !(raw is string) ? '' :
+        (raw.trim().lower().matches('^(semester[ ]*(i|1)|1|.*_1)$') ? 'Semester 1' :
+        (raw.trim().lower().matches('^(semester[ ]*(ii|2)|2|.*_2)$') ? 'Semester 2' :
+        raw.trim()));
+    }
+
     function normalizedStudentSemester(studentData) {
-      return !('semester' in studentData) ? '' :
-        (studentData.semester in ['Semester I', 'Semester 1', '1'] ? 'Semester 1' :
-        (studentData.semester in ['Semester II', 'Semester 2', '2'] ? 'Semester 2' :
-        studentData.semester));
+      return !('semester' in studentData) ? '' : canonicalSemesterLabel(studentData.semester);
     }
 
     function isCourseEligibleForStudent(courseData, studentData) {
@@ -287,7 +303,8 @@ service cloud.firestore {
              ('yearOfStudy' in studentData) &&
              courseData.yearOfStudy == studentData.yearOfStudy &&
              ('semester' in courseData) &&
-             courseData.semester == normalizedStudentSemester(studentData);
+             canonicalSemesterLabel(courseData.semester) != '' &&
+             canonicalSemesterLabel(courseData.semester) == normalizedStudentSemester(studentData);
     }
 
     function isValidCourse(data, courseId) {
@@ -404,10 +421,18 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt && (
                          (isOwner(userId) && isStudentOwnerUpdate(incoming(), existing())) ||
                          (isSuperAdmin() && isSuperAdminUserUpdate(incoming(), existing())) ||
-                         (isDepartmentAdminFor(existing().departmentId) && isDeptAdminStudentReview(incoming(), existing()))
+                         (isDepartmentAdminFor(existing().departmentId) && (
+                           isDeptAdminStudentReview(incoming(), existing()) ||
+                           isDeptAdminStudentArchive(incoming(), existing())
+                         ))
                        );
 
-      allow delete: if isSignedIn() && isValidId(userId) && isSuperAdmin();
+      allow delete: if isSignedIn() &&
+                       isValidId(userId) &&
+                       existing().role == 'student' && (
+                         isSuperAdmin() ||
+                         isDepartmentAdminFor(existing().departmentId)
+                       );
     }
 
     // 5. Authorized Administrators Registry (/admins/{adminId})
@@ -447,7 +472,13 @@ service cloud.firestore {
                        ]) &&
                        isValidAdminRecord(incoming(), adminId);
 
-      allow delete: if false;
+      // Only an active Super Admin can delete a Department Admin record.
+      // Cannot delete self and cannot delete any super_admin record (protects the last active Super Admin).
+      allow delete: if isSignedIn() &&
+                       isValidId(adminId) &&
+                       isSuperAdmin() &&
+                       adminId != request.auth.uid &&
+                       existing().role == 'department_admin';
     }
 
     // 5b. Server-Side Bootstrap & System Configuration Lock (/system_config/{docId})

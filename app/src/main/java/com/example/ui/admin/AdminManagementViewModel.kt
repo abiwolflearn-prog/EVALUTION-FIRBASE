@@ -22,6 +22,7 @@ import com.example.data.model.Teacher
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuDemoDataProvider
 import com.example.data.repository.AdminManagementRepository
+import com.example.data.repository.StudentDeleteOutcome
 import com.google.firebase.firestore.FirebaseFirestore
 import java.io.File
 import java.util.UUID
@@ -807,6 +808,200 @@ class AdminManagementViewModel(
           _isMutating.value = false
           _actionBanner.value =
             true to (error.localizedMessage ?: "Failed to update department student registration.")
+        }
+    }
+  }
+
+  fun deleteDepartmentAdmin(
+    targetAdmin: AdminAccountRecord,
+    reason: String,
+    adminProfile: UserProfile,
+  ) {
+    viewModelScope.launch {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
+        if (targetAdmin.uid == adminProfile.uid) {
+          _actionBanner.value = true to "Super Admin cannot delete their own administrator account."
+          return@launch
+        }
+        if (targetAdmin.role != UserProfile.ROLE_DEPARTMENT_ADMIN) {
+          _actionBanner.value = true to "Super Admin accounts are protected and cannot be deleted."
+          return@launch
+        }
+        demoAdmins = demoAdmins.filterNot { it.uid == targetAdmin.uid }
+        _actionBanner.value =
+          false to "Deleted Department Admin '${targetAdmin.fullName}' (${targetAdmin.email})."
+        loadSuperAdminDashboard(adminProfile)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteDepartmentAdmin(targetAdmin.uid, reason)
+        .onSuccess { deleted ->
+          _isMutating.value = false
+          _actionBanner.value =
+            false to "Deleted Department Admin '${deleted.fullName}' (${deleted.email}). Firestore admin access is revoked; remove the Firebase Auth account in Firebase Console if needed."
+          loadSuperAdminDashboard(adminProfile)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete Department Admin.")
+        }
+    }
+  }
+
+  fun deleteFaculty(
+    faculty: Faculty,
+    reason: String,
+    adminProfile: UserProfile,
+  ) {
+    viewModelScope.launch {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+        val blockers = buildList {
+          if (demoDepartments.any { it.facultyId == faculty.id }) add("departments")
+          if (demoTeachers.any { it.facultyId == faculty.id }) add("teachers")
+          if (demoStudents.any { it.facultyId == faculty.id }) add("students")
+          if (demoAdmins.any { it.facultyId == faculty.id }) add("administrators")
+        }
+        if (blockers.isNotEmpty()) {
+          _actionBanner.value =
+            true to "Cannot delete faculty '${faculty.name}' (${faculty.id}) because related records exist in: ${blockers.joinToString(", ")}."
+          return@launch
+        }
+        demoFaculties = demoFaculties.filterNot { it.id == faculty.id }
+        _actionBanner.value = false to "Deleted faculty '${faculty.name}' (${faculty.id})."
+        loadSuperAdminDashboard(adminProfile)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteFaculty(faculty.id, reason)
+        .onSuccess { deleted ->
+          _isMutating.value = false
+          _actionBanner.value = false to "Deleted faculty '${deleted.name}' (${deleted.id})."
+          loadSuperAdminDashboard(adminProfile)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete faculty.")
+        }
+    }
+  }
+
+  fun deleteDepartment(
+    department: Department,
+    reason: String,
+    adminProfile: UserProfile,
+  ) {
+    viewModelScope.launch {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+        val blockers = buildList {
+          if (demoStudents.any { it.departmentId == department.id }) add("students")
+          if (demoTeachers.any { it.departmentId == department.id }) add("teachers")
+          if (demoCourses.any { it.departmentId == department.id }) add("courses")
+          if (demoAdmins.any { it.departmentId == department.id }) add("administrators")
+        }
+        if (blockers.isNotEmpty()) {
+          _actionBanner.value =
+            true to "Cannot delete department '${department.name}' (${department.id}) because related records exist in: ${blockers.joinToString(", ")}."
+          return@launch
+        }
+        demoDepartments = demoDepartments.filterNot { it.id == department.id }
+        _actionBanner.value = false to "Deleted department '${department.name}' (${department.id})."
+        loadSuperAdminDashboard(adminProfile)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteDepartment(department.id, reason)
+        .onSuccess { deleted ->
+          _isMutating.value = false
+          _actionBanner.value = false to "Deleted department '${deleted.name}' (${deleted.id})."
+          loadSuperAdminDashboard(adminProfile)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete department.")
+        }
+    }
+  }
+
+  fun deleteStudentAsSuperAdmin(
+    student: UserProfile,
+    reason: String,
+    adminProfile: UserProfile,
+    adminRecord: AdminAccountRecord,
+  ) {
+    viewModelScope.launch {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+        demoStudents = demoStudents.filterNot { it.uid == student.uid }
+        _actionBanner.value =
+          false to "Deleted student '${student.fullName}' (${student.studentId})."
+        loadSuperAdminDashboard(adminProfile)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteOrArchiveStudent(student.uid, adminRecord, reason)
+        .onSuccess { outcome ->
+          _isMutating.value = false
+          _actionBanner.value =
+            when (outcome) {
+              is StudentDeleteOutcome.Deleted ->
+                false to "Deleted student profile '${outcome.student.fullName}' (${outcome.student.studentId}). No evaluations existed; remove the Firebase Auth account in Firebase Console if needed."
+              is StudentDeleteOutcome.Archived ->
+                false to "Archived student '${outcome.student.fullName}' (${outcome.student.studentId}) to preserve existing evaluation history."
+            }
+          loadSuperAdminDashboard(adminProfile)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete or archive student.")
+        }
+    }
+  }
+
+  fun deleteStudentAsDepartmentAdmin(
+    student: UserProfile,
+    reason: String,
+    adminRecord: AdminAccountRecord,
+  ) {
+    viewModelScope.launch {
+      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
+        demoStudents = demoStudents.filterNot {
+          it.uid == student.uid && it.departmentId == adminRecord.departmentId
+        }
+        _actionBanner.value =
+          false to "Deleted student '${student.fullName}' (${student.studentId})."
+        loadDepartmentAdminDashboard(adminRecord)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteOrArchiveStudent(student.uid, adminRecord, reason)
+        .onSuccess { outcome ->
+          _isMutating.value = false
+          _actionBanner.value =
+            when (outcome) {
+              is StudentDeleteOutcome.Deleted ->
+                false to "Deleted student profile '${outcome.student.fullName}' (${outcome.student.studentId}). No evaluations existed; remove the Firebase Auth account in Firebase Console if needed."
+              is StudentDeleteOutcome.Archived ->
+                false to "Archived student '${outcome.student.fullName}' (${outcome.student.studentId}) to preserve existing evaluation history."
+            }
+          loadDepartmentAdminDashboard(adminRecord)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete or archive student.")
         }
     }
   }

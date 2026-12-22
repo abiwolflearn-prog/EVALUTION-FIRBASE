@@ -683,6 +683,301 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
       )
     }
 
+  @Test
+  fun `16 department admin trims assigned departmentId and sees pending and approved own-department students only`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val facId = "fac_trim_$suffix"
+      val deptSeId = "dep_se_trim_$suffix"
+      val deptCsId = "dep_cs_trim_$suffix"
+
+      val deptAdminEmail = "dept_trim_$suffix@wcu.edu.et"
+      val deptAdminUid = signInVerifiedTestUser(deptAdminEmail)
+
+      val stuSePendingEmail = "stu_se_p_$suffix@gmail.com"
+      val stuSePendingUid = signInVerifiedTestUser(stuSePendingEmail)
+      val stuCsEmail = "stu_cs_t_$suffix@wcu.edu.et"
+      val stuCsUid = signInVerifiedTestUser(stuCsEmail)
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val adminRepo = AdminManagementRepository(firestore, auth)
+      val userRepo = UserProfileRepository(firestore, auth)
+
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.upsertFaculty(facId, "Engineering", "CET").getOrThrow()
+        adminRepo.upsertDepartment(deptSeId, "Software Engineering", facId, "SE").getOrThrow()
+        adminRepo.upsertDepartment(deptCsId, "Computer Science", facId, "CS").getOrThrow()
+        adminRepo.createDepartmentAdminAccount(
+          targetUid = deptAdminUid,
+          fullName = "SE Trim Head",
+          email = deptAdminEmail,
+          facultyId = facId,
+          departmentId = deptSeId,
+        ).getOrThrow()
+      }
+
+      signInVerifiedTestUser(stuSePendingEmail)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        userRepo.createStudentProfile(
+          fullName = "Pending SE Gmail",
+          email = stuSePendingEmail,
+          studentId = "WCU/7701/16",
+          facultyId = facId,
+          departmentId = deptSeId,
+          yearOfStudy = 3,
+          academicYear = "2026/27",
+          semester = "Semester I",
+        ).getOrThrow()
+      }
+
+      signInVerifiedTestUser(stuCsEmail)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        userRepo.createStudentProfile(
+          fullName = "CS Student",
+          email = stuCsEmail,
+          studentId = "WCU/7702/16",
+          facultyId = facId,
+          departmentId = deptCsId,
+          yearOfStudy = 3,
+          academicYear = "2026/27",
+          semester = "Semester I",
+        ).getOrThrow()
+      }
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val superAdminSummary =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.loadSuperAdminDashboardSummary(
+            UserProfile(
+              id = auth.currentUser!!.uid,
+              uid = auth.currentUser!!.uid,
+              email = TEST_SUPER_ADMIN_EMAIL,
+              role = UserProfile.ROLE_SUPER_ADMIN,
+              isActive = true,
+            )
+          ).getOrThrow()
+        }
+      assertTrue(superAdminSummary.students.any { it.uid == stuSePendingUid })
+      assertTrue(superAdminSummary.students.any { it.uid == stuCsUid })
+
+      signInVerifiedTestUser(deptAdminEmail)
+      val paddedRecord =
+        checkNotNull(withTimeout(DEFAULT_TIMEOUT_MS) { userRepo.resolveAdminAccountRecord().getOrThrow() })
+          .copy(facultyId = "  $facId  ", departmentId = "  $deptSeId  ")
+      val deptSummary =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.loadDepartmentAdminDashboardSummary(paddedRecord).getOrThrow()
+        }
+      assertEquals(1, deptSummary.departmentStudents.size)
+      assertEquals(stuSePendingUid, deptSummary.departmentStudents.first().uid)
+      assertEquals(1, deptSummary.totalStudents)
+      assertTrue(deptSummary.departmentStudents.none { it.uid == stuCsUid })
+    }
+
+  @Test
+  fun `17 safe student and department admin deletion preserves evaluation history and protects super admins`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val facId = "fac_del_$suffix"
+      val deptSeId = "dep_se_del_$suffix"
+      val deptCsId = "dep_cs_del_$suffix"
+      val semId = "sem_del_$suffix"
+      val tchId = "tch_del_$suffix"
+      val crsId = "crs_del_$suffix"
+
+      val deptAdminSeEmail = "dept_se_del_$suffix@wcu.edu.et"
+      val deptAdminSeUid = signInVerifiedTestUser(deptAdminSeEmail)
+      val deptAdminTargetEmail = "dept_tgt_del_$suffix@wcu.edu.et"
+      val deptAdminTargetUid = signInVerifiedTestUser(deptAdminTargetEmail)
+      val stuSeNoEvalEmail = "stu_noeval_se_$suffix@wcu.edu.et"
+      val stuSeNoEvalUid = signInVerifiedTestUser(stuSeNoEvalEmail)
+      val stuSeWithEvalEmail = "stu_eval_se_$suffix@gmail.com"
+      val stuSeWithEvalUid = signInVerifiedTestUser(stuSeWithEvalEmail)
+      val stuCsEmail = "stu_cs_del_$suffix@wcu.edu.et"
+      val stuCsUid = signInVerifiedTestUser(stuCsEmail)
+      val stuSupDelEmail = "stu_sup_del_$suffix@gmail.com"
+      val stuSupDelUid = signInVerifiedTestUser(stuSupDelEmail)
+
+      val superAdminUid = signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val adminRepo = AdminManagementRepository(firestore, auth)
+      val userRepo = UserProfileRepository(firestore, auth)
+      val studentRepo = StudentDashboardRepository(firestore, auth)
+
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.upsertFaculty(facId, "Engineering Del", "CET").getOrThrow()
+        adminRepo.upsertDepartment(deptSeId, "Software Eng Del", facId, "SE").getOrThrow()
+        adminRepo.upsertDepartment(deptCsId, "Computer Sci Del", facId, "CS").getOrThrow()
+        adminRepo.upsertSemester(semId, "Semester I", "2026/27", isActive = true, isEvaluationOpen = true).getOrThrow()
+        adminRepo.upsertTeacher(tchId, "Dr. Eval Teacher", "tch_del_$suffix@wcu.edu.et", facId, deptSeId, "SE", true, UserProfile.ROLE_SUPER_ADMIN, "").getOrThrow()
+        adminRepo.upsertCourse(crsId, "SE301", "Testing", tchId, deptSeId, semId, "2026/27", true, UserProfile.ROLE_SUPER_ADMIN, "", 3, "Semester I").getOrThrow()
+        adminRepo.createDepartmentAdminAccount(deptAdminSeUid, "SE Head Del", deptAdminSeEmail, facId, deptSeId).getOrThrow()
+        adminRepo.createDepartmentAdminAccount(deptAdminTargetUid, "CS Head Del", deptAdminTargetEmail, facId, deptCsId).getOrThrow()
+      }
+
+      // Register students
+      listOf(
+        stuSeNoEvalEmail to deptSeId,
+        stuSeWithEvalEmail to deptSeId,
+        stuCsEmail to deptCsId,
+        stuSupDelEmail to deptCsId,
+      ).forEach { (email, dept) ->
+        signInVerifiedTestUser(email)
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          userRepo.createStudentProfile(
+            fullName = "Student ${email.substringBefore('@')}",
+            email = email,
+            studentId = "WCU/${email.hashCode().and(0xFFF)}/16",
+            facultyId = facId,
+            departmentId = dept,
+            yearOfStudy = 3,
+            academicYear = "2026/27",
+            semester = "Semester I",
+          ).getOrThrow()
+        }
+      }
+
+      // Approve student who will submit an evaluation
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val superAdminRecord =
+        checkNotNull(withTimeout(DEFAULT_TIMEOUT_MS) { userRepo.resolveAdminAccountRecord().getOrThrow() })
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.reviewStudentAcademicRegistration(stuSeWithEvalUid, true, "", superAdminRecord).getOrThrow()
+      }
+
+      // Student submits evaluation
+      signInVerifiedTestUser(stuSeWithEvalEmail)
+      val ratings = (1..18).associate { "q_$it" to 5 }
+      val evalId =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          studentRepo.submitTeacherEvaluation(
+            studentUid = stuSeWithEvalUid,
+            teacherId = tchId,
+            courseId = crsId,
+            questionRatings = ratings,
+            comment = "Keep this evaluation record intact.",
+          ).getOrThrow().evaluationId
+        }
+
+      // Unauthorized student cannot delete anything (even if passing a spoofed AdminAccountRecord)
+      val unauthAttempt =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.deleteOrArchiveStudent(stuSeNoEvalUid, superAdminRecord, "unauthorized")
+        }
+      assertTrue("Unauthorized student must be denied deletion", unauthAttempt.isFailure)
+
+      // Dept Admin (SE): delete own-dept student without evals, archive own-dept student with evals, denied cross-dept
+      signInVerifiedTestUser(deptAdminSeEmail)
+      val seAdminRecord =
+        checkNotNull(withTimeout(DEFAULT_TIMEOUT_MS) { userRepo.resolveAdminAccountRecord().getOrThrow() })
+
+      val crossDeptAttempt =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.deleteOrArchiveStudent(stuCsUid, seAdminRecord, "cross dept")
+        }
+      assertTrue("Dept Admin must not delete cross-department student", crossDeptAttempt.isFailure)
+
+      val deleteSuperAttempt =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.deleteDepartmentAdmin(superAdminUid, "attempt")
+        }
+      assertTrue("Dept Admin must not delete Super Admin", deleteSuperAttempt.isFailure)
+
+      val seDeleteOutcome =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.deleteOrArchiveStudent(stuSeNoEvalUid, seAdminRecord, "withdrawn").getOrThrow()
+        }
+      assertTrue(seDeleteOutcome is StudentDeleteOutcome.Deleted)
+
+      val seArchiveOutcome =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.deleteOrArchiveStudent(stuSeWithEvalUid, seAdminRecord, "graduated").getOrThrow()
+        }
+      assertTrue(seArchiveOutcome is StudentDeleteOutcome.Archived)
+      val archivedSnap = firestore.collection("users").document(stuSeWithEvalUid).get().await()
+      assertTrue("Archived student doc must remain", archivedSnap.exists())
+      assertEquals(false, archivedSnap.getBoolean("isActive"))
+
+      // Evaluation history MUST remain intact
+      assertTrue(
+        "Evaluation history must remain intact after archiving student",
+        firestore.collection("evaluations").document(evalId).get().await().exists(),
+      )
+
+      // Super Admin: verify deleted student doc is gone, delete another student, delete Dept Admin, blocked from deleting self
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      assertFalse(firestore.collection("users").document(stuSeNoEvalUid).get().await().exists())
+      val superDeleteStu =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.deleteOrArchiveStudent(stuSupDelUid, superAdminRecord, "duplicate").getOrThrow()
+        }
+      assertTrue(superDeleteStu is StudentDeleteOutcome.Deleted)
+      assertFalse(firestore.collection("users").document(stuSupDelUid).get().await().exists())
+
+      val selfDeleteAttempt =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.deleteDepartmentAdmin(superAdminUid, "self")
+        }
+      assertTrue("Super Admin must not delete self / last active Super Admin", selfDeleteAttempt.isFailure)
+
+      val deletedDeptAdmin =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          adminRepo.deleteDepartmentAdmin(deptAdminTargetUid, "reassigned out").getOrThrow()
+        }
+      assertEquals(deptAdminTargetUid, deletedDeptAdmin.uid)
+      assertFalse(firestore.collection("admins").document(deptAdminTargetUid).get().await().exists())
+    }
+
+  @Test
+  fun `18 faculty and department deletion blocks when dependencies exist and deletes cleanly when empty`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val facWithDeptId = "fac_depblk_$suffix"
+      val deptWithCourseId = "dep_crsblk_$suffix"
+      val emptyFacId = "fac_empty_$suffix"
+      val emptyDeptId = "dep_empty_$suffix"
+      val tchId = "tch_blk_$suffix"
+      val crsId = "crs_blk_$suffix"
+      val semId = "sem_blk_$suffix"
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val adminRepo = AdminManagementRepository(firestore, auth)
+
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.upsertFaculty(facWithDeptId, "Faculty With Depts", "Has child dept").getOrThrow()
+        adminRepo.upsertDepartment(deptWithCourseId, "Dept With Records", facWithDeptId, "Has course").getOrThrow()
+        adminRepo.upsertSemester(semId, "Semester I", "2026/27", true, true).getOrThrow()
+        adminRepo.upsertTeacher(tchId, "Dr. Blocker", "blk_$suffix@wcu.edu.et", facWithDeptId, deptWithCourseId, "SE", true, UserProfile.ROLE_SUPER_ADMIN, "").getOrThrow()
+        adminRepo.upsertCourse(crsId, "SE401", "Capstone", tchId, deptWithCourseId, semId, "2026/27", true, UserProfile.ROLE_SUPER_ADMIN, "", 4, "Semester I").getOrThrow()
+
+        adminRepo.upsertFaculty(emptyFacId, "Empty Faculty", "No deps").getOrThrow()
+        adminRepo.upsertDepartment(emptyDeptId, "Empty Department", emptyFacId, "No deps").getOrThrow()
+      }
+
+      // Blocked: faculty with dependent department
+      val blockedFac = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteFaculty(facWithDeptId, "test") }
+      assertTrue("Faculty with dependent records must be blocked", blockedFac.isFailure)
+      assertTrue(firestore.collection("faculties").document(facWithDeptId).get().await().exists())
+      assertTrue(firestore.collection("departments").document(deptWithCourseId).get().await().exists())
+
+      // Blocked: department with dependent teachers/courses
+      val blockedDept = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteDepartment(deptWithCourseId, "test") }
+      assertTrue("Department with dependent records must be blocked", blockedDept.isFailure)
+      assertTrue(firestore.collection("departments").document(deptWithCourseId).get().await().exists())
+      assertTrue(firestore.collection("courses").document(crsId).get().await().exists())
+
+      // Allowed: delete empty department first, then empty faculty
+      val blockedEmptyFacWhileDeptExists = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteFaculty(emptyFacId, "too early") }
+      assertTrue("Faculty with even an empty child department must be blocked", blockedEmptyFacWhileDeptExists.isFailure)
+
+      val deletedDept = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteDepartment(emptyDeptId, "cleanup").getOrThrow() }
+      assertEquals(emptyDeptId, deletedDept.id)
+      assertFalse(firestore.collection("departments").document(emptyDeptId).get().await().exists())
+
+      val deletedFac = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteFaculty(emptyFacId, "cleanup").getOrThrow() }
+      assertEquals(emptyFacId, deletedFac.id)
+      assertFalse(firestore.collection("faculties").document(emptyFacId).get().await().exists())
+    }
+
   private companion object {
     const val DEFAULT_TIMEOUT_MS = 5000L
   }
