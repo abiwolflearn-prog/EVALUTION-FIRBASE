@@ -89,6 +89,8 @@ class EvaluationReportExportRuleTest : FirestoreEmulatorTestBase() {
           semesterId = semId,
           academicYear = "2026/27",
           actorRole = UserProfile.ROLE_SUPER_ADMIN,
+          yearOfStudy = 3,
+          semester = "Semester 1",
         ).getOrThrow()
 
         adminRepo.upsertCourse(
@@ -100,6 +102,8 @@ class EvaluationReportExportRuleTest : FirestoreEmulatorTestBase() {
           semesterId = semId,
           academicYear = "2026/27",
           actorRole = UserProfile.ROLE_SUPER_ADMIN,
+          yearOfStudy = 4,
+          semester = "Semester 1",
         ).getOrThrow()
       }
 

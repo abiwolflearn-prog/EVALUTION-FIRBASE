@@ -947,7 +947,8 @@ class AdminManagementRepository(
 
   /**
    * Creates or updates a Course document in `/courses/{courseId}`.
-   * Permitted for Super Admin (any department) or Department Admin (ONLY their assigned `departmentId`).
+   * Permitted for Super Admin (any department) or Department Admin (ONLY their assigned `departmentId`,
+   * with a teacher belonging to the same department, valid `yearOfStudy` 1..6, and `semester` Semester 1/2).
    */
   suspend fun upsertCourse(
     courseId: String,
@@ -960,45 +961,221 @@ class AdminManagementRepository(
     isActive: Boolean = true,
     actorRole: String,
     actorAssignedDepartmentId: String = "",
+    yearOfStudy: Int? = null,
+    semester: String = "",
   ): Result<Course> = runCatching {
-    requireUserId()
+    val callerUid = requireUserId()
     val cleanId = courseId.trim()
+    val cleanCode = courseCode.trim().uppercase()
+    val cleanName = courseName.trim()
+    val cleanTeacherId = teacherId.trim()
+    val cleanDeptId = departmentId.trim()
+    val cleanSemesterId = semesterId.trim()
+    val cleanAcademicYear = academicYear.trim()
+    val canonicalSemester =
+      if (semester.isNotBlank()) {
+        com.example.data.model.CourseAssignmentOptions.normalizeSemesterLabel(semester)
+      } else {
+        ""
+      }
+
+    require(cleanId.isNotBlank()) { "Course ID is required." }
+    require(cleanCode.length in 2..40) { "Course code must be between 2 and 40 characters." }
+    require(cleanName.length in 2..160) { "Course name must be between 2 and 160 characters." }
+    require(cleanTeacherId.isNotBlank()) { "Assigned teacher is required." }
+    require(cleanDeptId.isNotBlank()) { "Department is required." }
+    require(cleanSemesterId.isNotBlank()) { "Semester ID is required." }
+    require(cleanAcademicYear.length in 4..30) { "Academic year must be between 4 and 30 characters." }
+
+    if (actorRole == UserProfile.ROLE_DEPARTMENT_ADMIN) {
+      val adminSnap = db.collection(COLLECTION_ADMINS).document(callerUid).get().await()
+      val adminRecord =
+        if (adminSnap.exists()) {
+          adminSnap.toObject(
+            AdminAccountRecord::class.java,
+            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+          )
+        } else {
+          null
+        }
+      if (adminRecord == null || !adminRecord.isDepartmentAdmin) {
+        throw SecurityException(
+          "Access denied: Only an active Department Admin can manage department course assignments."
+        )
+      }
+      val assignedDeptId = adminRecord.departmentId.orEmpty()
+      if (cleanDeptId != assignedDeptId ||
+        (actorAssignedDepartmentId.isNotBlank() && actorAssignedDepartmentId != assignedDeptId)
+      ) {
+        throw SecurityException(
+          "Access denied: Department Admin ($assignedDeptId) cannot manage courses for department '$cleanDeptId'."
+        )
+      }
+      require(yearOfStudy != null && yearOfStudy in 1..6) {
+        "Academic year of study must be selected (1st Year to 6th Year)."
+      }
+      require(canonicalSemester in com.example.data.model.CourseAssignmentOptions.SEMESTER_OPTIONS) {
+        "Semester must be either 'Semester 1' or 'Semester 2'."
+      }
+
+      // Verify existing course (if editing) belongs to this Department Admin's department
+      val existingCourseSnap = db.collection(COLLECTION_COURSES).document(cleanId).get().await()
+      if (existingCourseSnap.exists()) {
+        val existingDeptId = existingCourseSnap.getString("departmentId").orEmpty()
+        if (existingDeptId != assignedDeptId) {
+          throw SecurityException(
+            "Access denied: Cannot modify course '$cleanId' belonging to department '$existingDeptId'."
+          )
+        }
+      }
+
+      // Verify assigned teacher exists and belongs to this Department Admin's department
+      val teacherSnap = db.collection(COLLECTION_TEACHERS).document(cleanTeacherId).get().await()
+      if (!teacherSnap.exists()) {
+        throw IllegalArgumentException(
+          "Selected teacher '$cleanTeacherId' does not exist in Firestore."
+        )
+      }
+      val teacherDeptId = teacherSnap.getString("departmentId").orEmpty()
+      if (teacherDeptId != assignedDeptId) {
+        throw SecurityException(
+          "Access denied: Teacher '$cleanTeacherId' belongs to department '$teacherDeptId', not '$assignedDeptId'."
+        )
+      }
+    } else {
+      if (yearOfStudy != null) {
+        require(yearOfStudy in 1..6) { "Year of study must be between 1 and 6." }
+      }
+      if (canonicalSemester.isNotBlank()) {
+        require(canonicalSemester in com.example.data.model.CourseAssignmentOptions.SEMESTER_OPTIONS) {
+          "Semester must be either 'Semester 1' or 'Semester 2'."
+        }
+      }
+    }
+
     val docRef = db.collection(COLLECTION_COURSES).document(cleanId)
     val payload =
-      mapOf(
+      mutableMapOf<String, Any>(
         "id" to cleanId,
-        "courseCode" to courseCode.trim().uppercase(),
-        "courseName" to courseName.trim(),
-        "teacherId" to teacherId.trim(),
-        "departmentId" to departmentId.trim(),
-        "semesterId" to semesterId.trim(),
-        "academicYear" to academicYear.trim(),
+        "courseCode" to cleanCode,
+        "courseName" to cleanName,
+        "teacherId" to cleanTeacherId,
+        "departmentId" to cleanDeptId,
+        "semesterId" to cleanSemesterId,
+        "academicYear" to cleanAcademicYear,
         "isActive" to isActive,
       )
+    if (yearOfStudy != null) {
+      payload["yearOfStudy"] = yearOfStudy
+    }
+    if (canonicalSemester.isNotBlank()) {
+      payload["semester"] = canonicalSemester
+    }
+
     try {
       docRef.set(payload).await()
+      val yearDetail =
+        yearOfStudy?.let { " • ${com.example.data.model.CourseAssignmentOptions.formatYearLabel(it)}" }.orEmpty()
+      val semDetail = canonicalSemester.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
       recordAuditLog(
         actorRole = actorRole,
         assignedDepartmentId = actorAssignedDepartmentId,
         action = "UPSERT_COURSE",
         targetCollection = COLLECTION_COURSES,
         targetDocumentId = cleanId,
-        details = "Saved course ${courseCode.trim().uppercase()} ($cleanId) in $departmentId",
+        details = "Saved course $cleanCode ($cleanId) in $cleanDeptId • teacher=$cleanTeacherId$yearDetail$semDetail • active=$isActive",
       )
       Course(
         id = cleanId,
-        courseCode = courseCode.trim().uppercase(),
-        courseName = courseName.trim(),
-        teacherId = teacherId.trim(),
-        departmentId = departmentId.trim(),
-        semesterId = semesterId.trim(),
-        academicYear = academicYear.trim(),
+        courseCode = cleanCode,
+        courseName = cleanName,
+        teacherId = cleanTeacherId,
+        departmentId = cleanDeptId,
+        semesterId = cleanSemesterId,
+        academicYear = cleanAcademicYear,
+        yearOfStudy = yearOfStudy,
+        semester = canonicalSemester,
         isActive = isActive,
       )
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.WRITE, docRef.path)
+      throw e
+    }
+  }
+
+  /**
+   * Activates or deactivates an existing course assignment strictly within the Department Admin's own department.
+   */
+  suspend fun setDepartmentCourseActiveStatus(
+    courseId: String,
+    isActive: Boolean,
+    adminRecord: AdminAccountRecord,
+  ): Result<Course> = runCatching {
+    val callerUid = requireUserId()
+    val cleanCourseId = courseId.trim()
+    require(cleanCourseId.isNotBlank()) { "Course ID is required." }
+
+    val adminSnap = db.collection(COLLECTION_ADMINS).document(callerUid).get().await()
+    val trustedAdmin =
+      if (adminSnap.exists()) {
+        adminSnap.toObject(
+          AdminAccountRecord::class.java,
+          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+        )
+      } else {
+        null
+      }
+    if (trustedAdmin == null || !trustedAdmin.isDepartmentAdmin) {
+      throw SecurityException(
+        "Access denied: Only an active Department Admin can update course assignment status."
+      )
+    }
+    val assignedDeptId = trustedAdmin.departmentId.orEmpty()
+    if (adminRecord.departmentId.orEmpty() != assignedDeptId) {
+      throw SecurityException(
+        "Access denied: Department mismatch for course assignment status update."
+      )
+    }
+
+    val docRef = db.collection(COLLECTION_COURSES).document(cleanCourseId)
+    val snap =
+      try {
+        docRef.get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, docRef.path)
+        throw e
+      }
+    if (!snap.exists()) {
+      throw IllegalArgumentException("Course assignment '$cleanCourseId' was not found.")
+    }
+    val existing =
+      snap.toObject(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        ?: throw IllegalStateException("Unable to read course assignment '$cleanCourseId'.")
+    if (existing.departmentId != assignedDeptId) {
+      throw SecurityException(
+        "Access denied: Department Admin ($assignedDeptId) cannot modify course '${existing.courseCode}' belonging to '${existing.departmentId}'."
+      )
+    }
+
+    try {
+      docRef.update("isActive", isActive).await()
+      recordAuditLog(
+        actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
+        assignedDepartmentId = assignedDeptId,
+        action = if (isActive) "ACTIVATE_COURSE_ASSIGNMENT" else "DEACTIVATE_COURSE_ASSIGNMENT",
+        targetCollection = COLLECTION_COURSES,
+        targetDocumentId = cleanCourseId,
+        details = "${if (isActive) "Activated" else "Deactivated"} course assignment ${existing.courseCode} ($cleanCourseId) in $assignedDeptId",
+      )
+      existing.copy(isActive = isActive)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docRef.path)
       throw e
     }
   }

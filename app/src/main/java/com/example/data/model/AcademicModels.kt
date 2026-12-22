@@ -49,10 +49,73 @@ data class Course(
   val departmentId: String = "",
   val semesterId: String = "",
   val academicYear: String = "",
+  val yearOfStudy: Int? = null,
+  val semester: String = "",
   @field:JvmField val isActive: Boolean = true,
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )
+
+object CourseAssignmentOptions {
+  const val SEMESTER_1 = "Semester 1"
+  const val SEMESTER_2 = "Semester 2"
+
+  val YEAR_OF_STUDY_OPTIONS: List<Pair<Int, String>> =
+    listOf(
+      1 to "1st Year",
+      2 to "2nd Year",
+      3 to "3rd Year",
+      4 to "4th Year",
+      5 to "5th Year",
+      6 to "6th Year",
+    )
+
+  val SEMESTER_OPTIONS: List<String> = listOf(SEMESTER_1, SEMESTER_2)
+
+  fun formatYearLabel(yearOfStudy: Int?): String =
+    YEAR_OF_STUDY_OPTIONS.firstOrNull { it.first == yearOfStudy }?.second
+      ?: if (yearOfStudy != null && yearOfStudy > 0) "Year $yearOfStudy" else "Unassigned Year"
+
+  fun normalizeSemesterLabel(raw: String): String {
+    val trimmed = raw.trim()
+    val lower = trimmed.lowercase()
+    return when {
+      lower == "semester 1" || lower == "semester i" || lower == "1" || lower.endsWith("_1") ->
+        SEMESTER_1
+      lower == "semester 2" || lower == "semester ii" || lower == "2" || lower.endsWith("_2") ->
+        SEMESTER_2
+      else -> trimmed
+    }
+  }
+
+  fun resolveCourseSemesterLabel(course: Course): String {
+    if (course.semester.isNotBlank()) return normalizeSemesterLabel(course.semester)
+    val fromId = normalizeSemesterLabel(course.semesterId)
+    return if (fromId in SEMESTER_OPTIONS) fromId else "Unassigned Semester"
+  }
+
+  fun defaultSemesterIdFor(semesterLabel: String, academicYear: String = "2026/27"): String {
+    val yearPrefix =
+      academicYear.trim().take(4).filter { it.isDigit() }.ifBlank { "2026" }
+    val semNumber =
+      when (normalizeSemesterLabel(semesterLabel)) {
+        SEMESTER_2 -> "2"
+        else -> "1"
+      }
+    return "sem_${yearPrefix}_$semNumber"
+  }
+
+  fun isEligibleForStudent(course: Course, student: UserProfile): Boolean {
+    if (!course.isActive) return false
+    if (course.departmentId != student.departmentId) return false
+    val courseYear = course.yearOfStudy ?: return false
+    if (courseYear != student.yearOfStudy) return false
+    val courseSemester = normalizeSemesterLabel(course.semester)
+    val studentSemester = normalizeSemesterLabel(student.semester)
+    if (courseSemester.isBlank() || studentSemester.isBlank()) return false
+    return courseSemester == studentSemester
+  }
+}
 
 @IgnoreExtraProperties
 data class Semester(

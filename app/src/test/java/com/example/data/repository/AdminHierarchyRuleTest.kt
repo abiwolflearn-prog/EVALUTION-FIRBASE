@@ -198,6 +198,8 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
             semesterId = semId,
             academicYear = "2026/27",
             actorRole = UserProfile.ROLE_SUPER_ADMIN,
+            yearOfStudy = 3,
+            semester = "Semester 1",
           )
           .getOrThrow()
 
@@ -275,6 +277,8 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
               academicYear = "2026/27",
               actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
               actorAssignedDepartmentId = deptSeId,
+              yearOfStudy = 3,
+              semester = "Semester 1",
             )
             .getOrThrow()
         assertEquals(crsSeId, createdCourse.id)
@@ -311,6 +315,8 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
             academicYear = "2026/27",
             actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
             actorAssignedDepartmentId = deptSeId,
+            yearOfStudy = 3,
+            semester = "Semester 1",
           )
         }
       assertTrue(

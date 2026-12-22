@@ -449,13 +449,34 @@ class AdminManagementViewModel(
     courseCode: String,
     courseName: String,
     teacherId: String,
-    semesterId: String,
+    yearOfStudy: Int,
+    semester: String,
+    semesterId: String = "",
     academicYear: String,
     isActive: Boolean,
     adminRecord: AdminAccountRecord,
   ) {
     val deptId = adminRecord.departmentId.orEmpty()
+    val canonicalSemester =
+      com.example.data.model.CourseAssignmentOptions.normalizeSemesterLabel(semester)
+    val resolvedAcademicYear = academicYear.trim().ifBlank { "2026/27" }
+    val resolvedSemesterId =
+      semesterId.trim().ifBlank {
+        com.example.data.model.CourseAssignmentOptions.defaultSemesterIdFor(
+          semesterLabel = canonicalSemester,
+          academicYear = resolvedAcademicYear,
+        )
+      }
+
     viewModelScope.launch {
+      if (yearOfStudy !in 1..6) {
+        _actionBanner.value = true to "Please select an Academic Year (1st Year to 6th Year)."
+        return@launch
+      }
+      if (canonicalSemester !in com.example.data.model.CourseAssignmentOptions.SEMESTER_OPTIONS) {
+        _actionBanner.value = true to "Please select a valid Semester (Semester 1 or Semester 2)."
+        return@launch
+      }
       if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
         val item =
           Course(
@@ -464,12 +485,17 @@ class AdminManagementViewModel(
             courseName = courseName.trim(),
             teacherId = teacherId.trim(),
             departmentId = deptId,
-            semesterId = semesterId.trim(),
-            academicYear = academicYear.trim(),
+            semesterId = resolvedSemesterId,
+            academicYear = resolvedAcademicYear,
+            yearOfStudy = yearOfStudy,
+            semester = canonicalSemester,
             isActive = isActive,
           )
         demoCourses = demoCourses.filterNot { it.id == item.id } + item
-        _actionBanner.value = false to "Department course '${item.courseCode}' saved in $deptId."
+        val statusLabel = if (isActive) "Active" else "Inactive"
+        _actionBanner.value =
+          false to
+            "Course assignment '${item.courseCode}' saved (${com.example.data.model.CourseAssignmentOptions.formatYearLabel(yearOfStudy)} • $canonicalSemester • $statusLabel)."
         loadDepartmentAdminDashboard(adminRecord)
         return@launch
       }
@@ -481,22 +507,64 @@ class AdminManagementViewModel(
         courseName = courseName,
         teacherId = teacherId,
         departmentId = deptId,
-        semesterId = semesterId,
-        academicYear = academicYear,
+        semesterId = resolvedSemesterId,
+        academicYear = resolvedAcademicYear,
         isActive = isActive,
         actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
         actorAssignedDepartmentId = deptId,
+        yearOfStudy = yearOfStudy,
+        semester = canonicalSemester,
       )
         .onSuccess { course ->
           _isMutating.value = false
+          val statusLabel = if (course.isActive) "Active" else "Inactive"
           _actionBanner.value =
-            false to "Department course '${course.courseCode}' saved in $deptId."
+            false to
+              "Course assignment '${course.courseCode}' saved (${com.example.data.model.CourseAssignmentOptions.formatYearLabel(course.yearOfStudy)} • ${course.semester} • $statusLabel)."
           loadDepartmentAdminDashboard(adminRecord)
         }
         .onFailure { error ->
           _isMutating.value = false
           _actionBanner.value =
-            true to (error.localizedMessage ?: "Failed to save department course.")
+            true to (error.message ?: error.localizedMessage ?: "Failed to save department course assignment.")
+        }
+    }
+  }
+
+  fun toggleDepartmentCourseStatus(
+    course: Course,
+    isActive: Boolean,
+    adminRecord: AdminAccountRecord,
+  ) {
+    val deptId = adminRecord.departmentId.orEmpty()
+    viewModelScope.launch {
+      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
+        demoCourses =
+          demoCourses.map {
+            if (it.id == course.id && it.departmentId == deptId) it.copy(isActive = isActive) else it
+          }
+        val verb = if (isActive) "activated" else "deactivated"
+        _actionBanner.value = false to "Course assignment '${course.courseCode}' $verb."
+        loadDepartmentAdminDashboard(adminRecord)
+        return@launch
+      }
+
+      _isMutating.value = true
+      repository.setDepartmentCourseActiveStatus(
+        courseId = course.id,
+        isActive = isActive,
+        adminRecord = adminRecord,
+      )
+        .onSuccess { updated ->
+          _isMutating.value = false
+          val verb = if (updated.isActive) "activated" else "deactivated"
+          _actionBanner.value = false to "Course assignment '${updated.courseCode}' $verb."
+          loadDepartmentAdminDashboard(adminRecord)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to update course assignment status.")
         }
     }
   }

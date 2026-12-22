@@ -12,6 +12,7 @@ import com.example.data.model.StudentDashboardSummary
 import com.example.data.model.Teacher
 import com.example.data.model.TeacherEvaluation
 import com.example.data.model.UserProfile
+import com.example.data.model.CourseAssignmentOptions
 import com.example.data.model.WcuAcademicCatalogFallback
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
@@ -99,7 +100,7 @@ class StudentDashboardRepository(
     }
 
     val departmentTeachers = fetchActiveTeachersForDepartment(profile.departmentId)
-    val departmentCourses = fetchActiveCoursesForDepartment(profile.departmentId, activeSemester?.id)
+    val departmentCourses = fetchActiveCoursesForStudent(profile)
     val studentEvaluations = fetchStudentEvaluations(profile.uid)
 
     // Also resolve any teachers assigned to courses or evaluated by the student if they belong to cross-cutting faculties
@@ -188,10 +189,13 @@ class StudentDashboardRepository(
               db.collection(COLLECTION_TEACHERS)
                 .whereEqualTo("departmentId", liveProfile.departmentId)
                 .whereEqualTo("isActive", true)
+            val normalizedSemester = CourseAssignmentOptions.normalizeSemesterLabel(liveProfile.semester)
             val coursesQuery =
               db.collection(COLLECTION_COURSES)
                 .whereEqualTo("departmentId", liveProfile.departmentId)
                 .whereEqualTo("isActive", true)
+                .whereEqualTo("yearOfStudy", liveProfile.yearOfStudy)
+                .whereEqualTo("semester", normalizedSemester)
             val evaluationsQuery =
               db.collection(COLLECTION_EVALUATIONS)
                 .whereEqualTo("studentId", uid)
@@ -342,30 +346,26 @@ class StudentDashboardRepository(
     }
   }
 
-  private suspend fun fetchActiveCoursesForDepartment(
-    departmentId: String,
-    activeSemesterId: String?,
-  ): List<Course> {
-    if (departmentId.isBlank()) return emptyList()
+  private suspend fun fetchActiveCoursesForStudent(profile: UserProfile): List<Course> {
+    if (profile.departmentId.isBlank() || profile.yearOfStudy !in 1..6) return emptyList()
+    val normalizedSemester = CourseAssignmentOptions.normalizeSemesterLabel(profile.semester)
+    if (normalizedSemester.isBlank()) return emptyList()
     return try {
       val querySnapshot =
         db.collection(COLLECTION_COURSES)
-          .whereEqualTo("departmentId", departmentId)
+          .whereEqualTo("departmentId", profile.departmentId)
           .whereEqualTo("isActive", true)
+          .whereEqualTo("yearOfStudy", profile.yearOfStudy)
+          .whereEqualTo("semester", normalizedSemester)
           .get()
           .await()
-      val courses =
-        querySnapshot.toObjects(
+      querySnapshot
+        .toObjects(
           Course::class.java,
           DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
         )
-      if (!activeSemesterId.isNullOrBlank()) {
-        val semesterMatched = courses.filter { it.semesterId == activeSemesterId }
-        if (semesterMatched.isNotEmpty()) semesterMatched.sortedBy { it.courseCode }
-        else courses.sortedBy { it.courseCode }
-      } else {
-        courses.sortedBy { it.courseCode }
-      }
+        .filter { CourseAssignmentOptions.isEligibleForStudent(it, profile) }
+        .sortedBy { it.courseCode }
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -421,22 +421,25 @@ class StudentDashboardRepository(
     courseById: Map<String, Course>,
     studentEvaluations: List<TeacherEvaluation>,
   ): StudentDashboardSummary {
-    val activeTeachersMap = linkedMapOf<String, Teacher>()
-    departmentTeachers.filter { it.isActive }.forEach { activeTeachersMap[it.id] = it }
-    departmentCourses.forEach { course ->
-      val assignedTeacher = teacherById[course.teacherId]
-      if (assignedTeacher != null && assignedTeacher.isActive) {
-        activeTeachersMap[assignedTeacher.id] = assignedTeacher
-      }
-    }
+    val allActiveTeachersMap = linkedMapOf<String, Teacher>()
+    departmentTeachers.filter { it.isActive }.forEach { allActiveTeachersMap[it.id] = it }
+    teacherById.values.filter { it.isActive }.forEach { allActiveTeachersMap[it.id] = it }
 
-    val availableTeachers = activeTeachersMap.values.sortedBy { it.fullName }
-
-    // Eligible courses are active department courses whose assigned teacher is active
+    // Eligible courses are active department courses matching student's year of study and semester
+    // whose assigned teacher is active.
     val eligibleCourses =
       departmentCourses.filter { course ->
-        course.isActive && activeTeachersMap.containsKey(course.teacherId)
+        CourseAssignmentOptions.isEligibleForStudent(course, profile) &&
+          allActiveTeachersMap.containsKey(course.teacherId)
       }
+
+    // Students see only teachers assigned to their eligible courses.
+    val eligibleTeacherIds = eligibleCourses.map { it.teacherId }.toSet()
+    val availableTeachers =
+      allActiveTeachersMap.values
+        .filter { it.id in eligibleTeacherIds }
+        .sortedBy { it.fullName }
+    val activeTeachersMap = availableTeachers.associateBy { it.id }
 
     // Determine which eligible courses have already been evaluated by this student
     val evaluatedCourseSemesterKeys =
@@ -566,7 +569,9 @@ class StudentDashboardRepository(
 
     val course =
       fetchCourseOrNull(courseId)
-        ?: throw IllegalArgumentException("Course '$courseId' was not found.")
+        ?: throw SecurityException(
+          "Course '$courseId' was not found or is not eligible for your department, academic year, and semester."
+        )
     if (!course.isActive) {
       throw IllegalStateException("Course '${course.courseCode}' is not currently active.")
     }
@@ -575,10 +580,21 @@ class StudentDashboardRepository(
         "Department mismatch: you can only evaluate courses assigned to your department (${profile.departmentId})."
       )
     }
+    if (!CourseAssignmentOptions.isEligibleForStudent(course, profile)) {
+      throw SecurityException(
+        "Eligibility mismatch: course '${course.courseCode}' is assigned to ${CourseAssignmentOptions.formatYearLabel(course.yearOfStudy)} / ${CourseAssignmentOptions.resolveCourseSemesterLabel(course)}, which does not match your profile (${CourseAssignmentOptions.formatYearLabel(profile.yearOfStudy)} / ${CourseAssignmentOptions.normalizeSemesterLabel(profile.semester)})."
+      )
+    }
     if (course.teacherId != teacherId) {
       throw IllegalArgumentException(
         "Instructor mismatch: teacher '$teacherId' is not assigned to course '${course.courseCode}'."
       )
+    }
+    val assignedTeacher =
+      fetchTeacherOrNull(teacherId)
+        ?: throw IllegalArgumentException("Assigned teacher '$teacherId' was not found.")
+    if (!assignedTeacher.isActive) {
+      throw IllegalStateException("Assigned teacher '${assignedTeacher.fullName}' is not currently active.")
     }
 
     val activeSemester = fetchActiveSemesterOrNull()

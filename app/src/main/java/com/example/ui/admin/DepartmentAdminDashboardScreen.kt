@@ -38,12 +38,16 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -75,6 +79,8 @@ import com.example.R
 import com.example.WcuUniversityBanner
 import com.example.data.export.EvaluationReportExporter
 import com.example.data.model.AdminAccountRecord
+import com.example.data.model.Course
+import com.example.data.model.CourseAssignmentOptions
 import com.example.data.model.DepartmentAdminDashboardSummary
 import com.example.data.model.UserProfile
 import com.example.ui.theme.WcuGold500
@@ -612,15 +618,24 @@ fun DepartmentAdminDashboardScreen(
                   DepartmentAdminCoursesSection(
                     summary = summary,
                     isMutating = isMutating,
-                    onSaveCourse = { id, code, name, teacherId, semId, year ->
+                    onSaveCourse = { id, code, name, teacherId, yearOfStudy, semester, semId, year, isActive ->
                       viewModel.saveCourseAsDepartmentAdmin(
                         courseId = id,
                         courseCode = code,
                         courseName = name,
                         teacherId = teacherId,
+                        yearOfStudy = yearOfStudy,
+                        semester = semester,
                         semesterId = semId,
                         academicYear = year,
-                        isActive = true,
+                        isActive = isActive,
+                        adminRecord = adminRecord,
+                      )
+                    },
+                    onToggleCourseStatus = { course, newActive ->
+                      viewModel.toggleDepartmentCourseStatus(
+                        course = course,
+                        isActive = newActive,
                         adminRecord = adminRecord,
                       )
                     },
@@ -976,20 +991,94 @@ private fun DepartmentAdminTeachersSection(
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun DepartmentAdminCoursesSection(
   summary: DepartmentAdminDashboardSummary,
   isMutating: Boolean,
-  onSaveCourse: (String, String, String, String, String, String) -> Unit,
+  onSaveCourse: (
+    courseId: String,
+    courseCode: String,
+    courseName: String,
+    teacherId: String,
+    yearOfStudy: Int,
+    semester: String,
+    semesterId: String,
+    academicYear: String,
+    isActive: Boolean,
+  ) -> Unit,
+  onToggleCourseStatus: (course: Course, isActive: Boolean) -> Unit,
 ) {
+  val deptCourses = summary.departmentCourses
+  val deptTeachers = summary.departmentTeachers
+  val activeTeachers = remember(deptTeachers) { deptTeachers.filter { it.isActive } }
+  val teachersById = remember(deptTeachers) { deptTeachers.associateBy { it.id } }
+
+  // Null means creating a new course assignment; non-null means editing an existing department course
+  var selectedExistingCourseId by rememberSaveable { mutableStateOf("") }
   var idInput by rememberSaveable { mutableStateOf("") }
   var codeInput by rememberSaveable { mutableStateOf("") }
   var nameInput by rememberSaveable { mutableStateOf("") }
-  var teacherIdInput by rememberSaveable {
-    mutableStateOf(summary.departmentTeachers.firstOrNull()?.id.orEmpty())
+  var teacherIdInput by rememberSaveable { mutableStateOf("") }
+  var selectedYearOfStudy by rememberSaveable { mutableStateOf(1) }
+  var selectedSemester by rememberSaveable { mutableStateOf(CourseAssignmentOptions.SEMESTER_1) }
+  var semesterIdInput by rememberSaveable { mutableStateOf("") }
+  var academicYearInput by rememberSaveable { mutableStateOf("2026/27") }
+  var isActiveInput by rememberSaveable { mutableStateOf(true) }
+
+  var courseDropdownExpanded by remember { mutableStateOf(false) }
+  var teacherDropdownExpanded by remember { mutableStateOf(false) }
+  var yearDropdownExpanded by remember { mutableStateOf(false) }
+  var semesterDropdownExpanded by remember { mutableStateOf(false) }
+
+  val selectableTeachers =
+    remember(activeTeachers, deptTeachers, teacherIdInput) {
+      val current = deptTeachers.firstOrNull { it.id == teacherIdInput }
+      if (current != null && activeTeachers.none { it.id == current.id }) {
+        activeTeachers + current
+      } else {
+        activeTeachers
+      }
+    }
+
+  LaunchedEffect(activeTeachers, selectedExistingCourseId) {
+    if (selectedExistingCourseId.isBlank() &&
+      selectableTeachers.none { it.id == teacherIdInput }
+    ) {
+      teacherIdInput = activeTeachers.firstOrNull()?.id.orEmpty()
+    }
   }
-  var semesterIdInput by rememberSaveable { mutableStateOf("sem_2025_1") }
-  var academicYearInput by rememberSaveable { mutableStateOf("2024/2025") }
+
+  fun loadCourseIntoForm(course: Course) {
+    selectedExistingCourseId = course.id
+    idInput = course.id
+    codeInput = course.courseCode
+    nameInput = course.courseName
+    teacherIdInput = course.teacherId
+    selectedYearOfStudy = course.yearOfStudy?.takeIf { it in 1..6 } ?: 1
+    val resolvedSem = CourseAssignmentOptions.resolveCourseSemesterLabel(course)
+    selectedSemester =
+      if (resolvedSem in CourseAssignmentOptions.SEMESTER_OPTIONS) resolvedSem
+      else CourseAssignmentOptions.SEMESTER_1
+    semesterIdInput = course.semesterId
+    academicYearInput = course.academicYear.ifBlank { "2026/27" }
+    isActiveInput = course.isActive
+  }
+
+  fun resetFormToNew() {
+    selectedExistingCourseId = ""
+    idInput = ""
+    codeInput = ""
+    nameInput = ""
+    teacherIdInput = activeTeachers.firstOrNull()?.id.orEmpty()
+    selectedYearOfStudy = 1
+    selectedSemester = CourseAssignmentOptions.SEMESTER_1
+    semesterIdInput = ""
+    academicYearInput = "2026/27"
+    isActiveInput = true
+  }
+
+  val isEditingExisting = selectedExistingCourseId.isNotBlank()
 
   Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
     Card(
@@ -1000,78 +1089,397 @@ private fun DepartmentAdminCoursesSection(
     ) {
       Column(
         modifier = Modifier.padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Text(
-          text = "Add or Update Course in ${summary.departmentDisplayName}",
+          text = if (isEditingExisting) {
+            "Edit Course Assignment (${codeInput.ifBlank { selectedExistingCourseId }})"
+          } else {
+            "Assign Course & Teacher in ${summary.departmentDisplayName}"
+          },
           style = MaterialTheme.typography.titleMedium,
           fontWeight = FontWeight.Bold,
         )
-        OutlinedTextField(
-          value = idInput,
-          onValueChange = { idInput = it },
-          label = { Text("Course ID (e.g. crs_se_409)") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
+        Text(
+          text = "Locked to Department ${summary.adminRecord.departmentId}. Only courses and teachers in your department can be assigned.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        OutlinedTextField(
-          value = codeInput,
-          onValueChange = { codeInput = it },
-          label = { Text("Course Code (e.g. SENG409)") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-          value = nameInput,
-          onValueChange = { nameInput = it },
-          label = { Text("Course Title") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-          value = teacherIdInput,
-          onValueChange = { teacherIdInput = it },
-          label = { Text("Assigned Teacher ID") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        Button(
-          onClick = {
-            onSaveCourse(idInput, codeInput, nameInput, teacherIdInput, semesterIdInput, academicYearInput)
-            idInput = ""
-            codeInput = ""
-            nameInput = ""
-          },
-          enabled = !isMutating && idInput.isNotBlank() && codeInput.isNotBlank() && nameInput.isNotBlank() && teacherIdInput.isNotBlank(),
-          modifier = Modifier.testTag("dept_admin_save_course_button"),
+
+        // Existing Course Selector (or Create New Course)
+        ExposedDropdownMenuBox(
+          expanded = courseDropdownExpanded,
+          onExpandedChange = { courseDropdownExpanded = !courseDropdownExpanded },
         ) {
-          Text("Save Department Course")
+          val selectedCourseLabel =
+            deptCourses.firstOrNull { it.id == selectedExistingCourseId }?.let {
+              "${it.courseCode} — ${it.courseName}"
+            } ?: "Create New Department Course"
+          OutlinedTextField(
+            value = selectedCourseLabel,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text("Course") },
+            trailingIcon = {
+              ExposedDropdownMenuDefaults.TrailingIcon(expanded = courseDropdownExpanded)
+            },
+            modifier = Modifier
+              .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+              .fillMaxWidth()
+              .testTag("dept_admin_course_dropdown"),
+          )
+          ExposedDropdownMenu(
+            expanded = courseDropdownExpanded,
+            onDismissRequest = { courseDropdownExpanded = false },
+          ) {
+            DropdownMenuItem(
+              text = { Text("Create New Department Course") },
+              onClick = {
+                resetFormToNew()
+                courseDropdownExpanded = false
+              },
+            )
+            deptCourses.forEach { course ->
+              DropdownMenuItem(
+                text = { Text("${course.courseCode} — ${course.courseName}") },
+                onClick = {
+                  loadCourseIntoForm(course)
+                  courseDropdownExpanded = false
+                },
+              )
+            }
+          }
+        }
+
+        // Academic Year of Study (1st Year - 6th Year)
+        ExposedDropdownMenuBox(
+          expanded = yearDropdownExpanded,
+          onExpandedChange = { yearDropdownExpanded = !yearDropdownExpanded },
+        ) {
+          OutlinedTextField(
+            value = CourseAssignmentOptions.formatYearLabel(selectedYearOfStudy),
+            onValueChange = {},
+            readOnly = true,
+            label = { Text("Academic Year") },
+            trailingIcon = {
+              ExposedDropdownMenuDefaults.TrailingIcon(expanded = yearDropdownExpanded)
+            },
+            modifier = Modifier
+              .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+              .fillMaxWidth()
+              .testTag("dept_admin_year_dropdown"),
+          )
+          ExposedDropdownMenu(
+            expanded = yearDropdownExpanded,
+            onDismissRequest = { yearDropdownExpanded = false },
+          ) {
+            CourseAssignmentOptions.YEAR_OF_STUDY_OPTIONS.forEach { (yearValue, yearLabel) ->
+              DropdownMenuItem(
+                text = { Text(yearLabel) },
+                onClick = {
+                  selectedYearOfStudy = yearValue
+                  yearDropdownExpanded = false
+                },
+              )
+            }
+          }
+        }
+
+        // Semester (Semester 1 / Semester 2)
+        ExposedDropdownMenuBox(
+          expanded = semesterDropdownExpanded,
+          onExpandedChange = { semesterDropdownExpanded = !semesterDropdownExpanded },
+        ) {
+          OutlinedTextField(
+            value = selectedSemester,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text("Semester") },
+            trailingIcon = {
+              ExposedDropdownMenuDefaults.TrailingIcon(expanded = semesterDropdownExpanded)
+            },
+            modifier = Modifier
+              .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+              .fillMaxWidth()
+              .testTag("dept_admin_semester_dropdown"),
+          )
+          ExposedDropdownMenu(
+            expanded = semesterDropdownExpanded,
+            onDismissRequest = { semesterDropdownExpanded = false },
+          ) {
+            CourseAssignmentOptions.SEMESTER_OPTIONS.forEach { semLabel ->
+              DropdownMenuItem(
+                text = { Text(semLabel) },
+                onClick = {
+                  selectedSemester = semLabel
+                  if (!isEditingExisting) {
+                    semesterIdInput = ""
+                  }
+                  semesterDropdownExpanded = false
+                },
+              )
+            }
+          }
+        }
+
+        if (!isEditingExisting) {
+          OutlinedTextField(
+            value = idInput,
+            onValueChange = { idInput = it },
+            label = { Text("Course ID (e.g. crs_se_409)") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("dept_admin_course_id_input"),
+          )
+          OutlinedTextField(
+            value = codeInput,
+            onValueChange = { codeInput = it },
+            label = { Text("Course Code (e.g. SENG409)") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("dept_admin_course_code_input"),
+          )
+          OutlinedTextField(
+            value = nameInput,
+            onValueChange = { nameInput = it },
+            label = { Text("Course Title") },
+            singleLine = true,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("dept_admin_course_name_input"),
+          )
+        }
+
+        // Department-Scoped Teacher Dropdown
+        ExposedDropdownMenuBox(
+          expanded = teacherDropdownExpanded,
+          onExpandedChange = {
+            if (selectableTeachers.isNotEmpty()) {
+              teacherDropdownExpanded = !teacherDropdownExpanded
+            }
+          },
+        ) {
+          val selectedTeacherLabel =
+            selectableTeachers.firstOrNull { it.id == teacherIdInput }?.let {
+              if (it.isActive) it.fullName else "${it.fullName} (Inactive)"
+            } ?: if (selectableTeachers.isEmpty()) "No active teachers in department" else "Select Teacher"
+          OutlinedTextField(
+            value = selectedTeacherLabel,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text("Assigned Teacher") },
+            trailingIcon = {
+              ExposedDropdownMenuDefaults.TrailingIcon(expanded = teacherDropdownExpanded)
+            },
+            modifier = Modifier
+              .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+              .fillMaxWidth()
+              .testTag("dept_admin_teacher_dropdown"),
+          )
+          ExposedDropdownMenu(
+            expanded = teacherDropdownExpanded,
+            onDismissRequest = { teacherDropdownExpanded = false },
+          ) {
+            selectableTeachers.forEach { teacher ->
+              DropdownMenuItem(
+                text = {
+                  Text(if (teacher.isActive) teacher.fullName else "${teacher.fullName} (Inactive)")
+                },
+                onClick = {
+                  teacherIdInput = teacher.id
+                  teacherDropdownExpanded = false
+                },
+              )
+            }
+          }
+        }
+
+        OutlinedTextField(
+          value = academicYearInput,
+          onValueChange = { academicYearInput = it },
+          label = { Text("Academic Calendar Year (e.g. 2026/27)") },
+          singleLine = true,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("dept_admin_calendar_year_input"),
+        )
+
+        // Assignment Status: Active / Inactive
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(
+            text = "Assignment Status",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+              selected = isActiveInput,
+              onClick = { isActiveInput = true },
+              label = { Text("Active") },
+              modifier = Modifier.testTag("dept_admin_assignment_status_active"),
+            )
+            FilterChip(
+              selected = !isActiveInput,
+              onClick = { isActiveInput = false },
+              label = { Text("Inactive") },
+              modifier = Modifier.testTag("dept_admin_assignment_status_inactive"),
+            )
+          }
+        }
+
+        val canSave =
+          !isMutating &&
+            idInput.trim().isNotBlank() &&
+            codeInput.trim().length >= 2 &&
+            nameInput.trim().length >= 2 &&
+            teacherIdInput.isNotBlank() &&
+            selectableTeachers.any { it.id == teacherIdInput } &&
+            selectedYearOfStudy in 1..6 &&
+            selectedSemester in CourseAssignmentOptions.SEMESTER_OPTIONS &&
+            academicYearInput.trim().length >= 4
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Button(
+            onClick = {
+              onSaveCourse(
+                idInput,
+                codeInput,
+                nameInput,
+                teacherIdInput,
+                selectedYearOfStudy,
+                selectedSemester,
+                semesterIdInput,
+                academicYearInput,
+                isActiveInput,
+              )
+              resetFormToNew()
+            },
+            enabled = canSave,
+            modifier = Modifier
+              .weight(1f)
+              .testTag("dept_admin_save_course_button"),
+          ) {
+            Text(if (isEditingExisting) "Update Assignment" else "Save Assignment")
+          }
+          if (isEditingExisting) {
+            OutlinedButton(
+              onClick = { resetFormToNew() },
+              enabled = !isMutating,
+              modifier = Modifier.testTag("dept_admin_cancel_edit_course_button"),
+            ) {
+              Text("Cancel")
+            }
+          }
         }
       }
     }
 
-    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+    Card(
+      modifier = Modifier
+        .fillMaxWidth()
+        .testTag("dept_admin_courses_list_card"),
+      shape = RoundedCornerShape(16.dp),
+    ) {
       Column(
         modifier = Modifier.padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         Text(
-          text = "Department Courses (${summary.departmentCourses.size})",
+          text = "Department Course Assignments (${deptCourses.size})",
           style = MaterialTheme.typography.titleMedium,
           fontWeight = FontWeight.Bold,
         )
-        summary.departmentCourses.forEach { course ->
-          Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-              Text("${course.courseCode} — ${course.courseName}", fontWeight = FontWeight.Bold)
-              Text(
-                "Teacher: ${course.teacherId} • Semester: ${course.semesterId} (${course.academicYear})",
-                style = MaterialTheme.typography.bodySmall,
-              )
+        if (deptCourses.isEmpty()) {
+          Text(
+            text = "No course assignments in ${summary.departmentDisplayName} yet.",
+            style = MaterialTheme.typography.bodySmall,
+          )
+        } else {
+          deptCourses.forEach { course ->
+            val teacherLabel =
+              teachersById[course.teacherId]?.fullName ?: course.teacherId
+            val yearLabel = CourseAssignmentOptions.formatYearLabel(course.yearOfStudy)
+            val semLabel = CourseAssignmentOptions.resolveCourseSemesterLabel(course)
+            Surface(
+              color = MaterialTheme.colorScheme.surfaceVariant,
+              shape = RoundedCornerShape(12.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("dept_admin_course_item_${course.id}"),
+            ) {
+              Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "${course.courseCode} — ${course.courseName}",
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                  )
+                  Surface(
+                    color = if (course.isActive) {
+                      MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                      MaterialTheme.colorScheme.errorContainer
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                  ) {
+                    Text(
+                      text = if (course.isActive) "Active" else "Inactive",
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.Bold,
+                      color = if (course.isActive) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                      } else {
+                        MaterialTheme.colorScheme.onErrorContainer
+                      },
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                  }
+                }
+                Text(
+                  text = "Teacher: $teacherLabel",
+                  style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                  text = "$yearLabel • $semLabel • Calendar: ${course.academicYear}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  OutlinedButton(
+                    onClick = { loadCourseIntoForm(course) },
+                    enabled = !isMutating,
+                    modifier = Modifier
+                      .weight(1f)
+                      .testTag("dept_admin_edit_course_${course.id}"),
+                  ) {
+                    Text("Edit")
+                  }
+                  Button(
+                    onClick = { onToggleCourseStatus(course, !course.isActive) },
+                    enabled = !isMutating,
+                    modifier = Modifier
+                      .weight(1f)
+                      .testTag("dept_admin_toggle_course_${course.id}"),
+                  ) {
+                    Text(if (course.isActive) "Deactivate" else "Activate")
+                  }
+                }
+              }
             }
           }
         }

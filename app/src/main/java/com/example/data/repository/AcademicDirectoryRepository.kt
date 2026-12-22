@@ -9,6 +9,7 @@ import com.example.data.model.Semester
 import com.example.data.model.Teacher
 import com.example.data.model.TeacherEvaluation
 import com.example.data.model.UserProfile
+import com.example.data.model.CourseAssignmentOptions
 import com.example.data.model.WcuAcademicCatalogFallback
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
@@ -148,12 +149,15 @@ class AcademicDirectoryRepository(
   }
 
   /**
-   * Loads active courses from `/courses` (`isActive == true`), optionally filtered by `departmentId`, `teacherId`, or `semesterId`.
+   * Loads active courses from `/courses` (`isActive == true`), optionally filtered by `departmentId`,
+   * `teacherId`, `semesterId`, `yearOfStudy`, or canonical `semester` (`Semester 1` / `Semester 2`).
    */
   suspend fun loadActiveCourses(
     departmentId: String? = null,
     teacherId: String? = null,
     semesterId: String? = null,
+    yearOfStudy: Int? = null,
+    semester: String? = null,
     limitCount: Long = DEFAULT_PAGE_LIMIT,
   ): Result<List<Course>> = runCatching {
     requireUserId()
@@ -169,6 +173,12 @@ class AcademicDirectoryRepository(
       }
       if (!semesterId.isNullOrBlank()) {
         query = query.whereEqualTo("semesterId", semesterId)
+      }
+      if (yearOfStudy != null && yearOfStudy in 1..6) {
+        query = query.whereEqualTo("yearOfStudy", yearOfStudy)
+      }
+      if (!semester.isNullOrBlank()) {
+        query = query.whereEqualTo("semester", CourseAssignmentOptions.normalizeSemesterLabel(semester))
       }
       val snapshot = query.limit(limitCount).get().await()
       snapshot
@@ -219,7 +229,14 @@ class AcademicDirectoryRepository(
     val faculty = fetchFacultySafely(teacher.facultyId)
     val department = fetchDepartmentSafely(teacher.departmentId)
     val activeSemester = fetchActiveSemesterSafely()
-    val assignedCourses = loadActiveCourses(teacherId = teacher.id).getOrDefault(emptyList())
+    val normalizedSemester = CourseAssignmentOptions.normalizeSemesterLabel(studentProfile.semester)
+    val assignedCourses =
+      loadActiveCourses(
+        departmentId = studentProfile.departmentId,
+        teacherId = teacher.id,
+        yearOfStudy = studentProfile.yearOfStudy,
+        semester = normalizedSemester,
+      ).getOrDefault(emptyList())
     val evaluatedKeys = fetchStudentEvaluatedKeys(studentProfile.uid)
 
     val semesterLabel =
@@ -260,11 +277,36 @@ class AcademicDirectoryRepository(
   suspend fun loadAcademicDirectorySnapshot(
     studentUid: String = requireUserId(),
     limitCount: Long = DEFAULT_PAGE_LIMIT,
+    studentProfile: UserProfile? = null,
   ): Result<AcademicDirectorySnapshot> = runCatching {
+    val resolvedProfile =
+      studentProfile
+        ?: try {
+          db.collection(COLLECTION_USERS)
+            .document(studentUid)
+            .get()
+            .await()
+            .toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          null
+        }
     val faculties = loadActiveFaculties(limitCount).getOrThrow()
     val departments = loadActiveDepartments(limitCount = limitCount).getOrThrow()
     val teachers = loadActiveTeachers(limitCount = limitCount).getOrThrow()
-    val courses = loadActiveCourses(limitCount = limitCount).getOrThrow()
+    val courses =
+      if (resolvedProfile != null && resolvedProfile.role == UserProfile.ROLE_STUDENT) {
+        val normalizedSemester = CourseAssignmentOptions.normalizeSemesterLabel(resolvedProfile.semester)
+        loadActiveCourses(
+          departmentId = resolvedProfile.departmentId,
+          yearOfStudy = resolvedProfile.yearOfStudy,
+          semester = normalizedSemester,
+          limitCount = limitCount,
+        ).getOrThrow()
+      } else {
+        loadActiveCourses(limitCount = limitCount).getOrThrow()
+      }
     val activeSemester = fetchActiveSemesterSafely()
     val evaluatedKeys = fetchStudentEvaluatedKeys(studentUid)
 
@@ -416,6 +458,7 @@ class AcademicDirectoryRepository(
   }
 
   companion object {
+    const val COLLECTION_USERS = "users"
     const val COLLECTION_FACULTIES = "faculties"
     const val COLLECTION_DEPARTMENTS = "departments"
     const val COLLECTION_TEACHERS = "teachers"

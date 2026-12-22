@@ -255,6 +255,40 @@ service cloud.firestore {
              data.isActive is bool;
     }
 
+    function hasValidCourseAssignment(data) {
+      return ('yearOfStudy' in data) &&
+             data.yearOfStudy is int &&
+             data.yearOfStudy >= 1 &&
+             data.yearOfStudy <= 6 &&
+             ('semester' in data) &&
+             data.semester is string &&
+             data.semester in ['Semester 1', 'Semester 2'];
+    }
+
+    function teacherBelongsToDepartment(teacherId, deptId) {
+      return teacherId is string &&
+             deptId is string &&
+             exists(/databases/$(database)/documents/teachers/$(teacherId)) &&
+             get(/databases/$(database)/documents/teachers/$(teacherId)).data.departmentId == deptId;
+    }
+
+    function normalizedStudentSemester(studentData) {
+      return !('semester' in studentData) ? '' :
+        (studentData.semester in ['Semester I', 'Semester 1', '1'] ? 'Semester 1' :
+        (studentData.semester in ['Semester II', 'Semester 2', '2'] ? 'Semester 2' :
+        studentData.semester));
+    }
+
+    function isCourseEligibleForStudent(courseData, studentData) {
+      return courseData.isActive == true &&
+             courseData.departmentId == studentData.departmentId &&
+             ('yearOfStudy' in courseData) &&
+             ('yearOfStudy' in studentData) &&
+             courseData.yearOfStudy == studentData.yearOfStudy &&
+             ('semester' in courseData) &&
+             courseData.semester == normalizedStudentSemester(studentData);
+    }
+
     function isValidCourse(data, courseId) {
       return data.id == courseId &&
              data.courseCode is string && data.courseCode.size() >= 2 && data.courseCode.size() <= 40 &&
@@ -263,6 +297,8 @@ service cloud.firestore {
              data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 80 &&
              data.semesterId is string && data.semesterId.size() >= 1 && data.semesterId.size() <= 80 &&
              data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 30 &&
+             (!('yearOfStudy' in data) || (data.yearOfStudy is int && data.yearOfStudy >= 1 && data.yearOfStudy <= 6)) &&
+             (!('semester' in data) || (data.semester is string && data.semester in ['Semester 1', 'Semester 2'])) &&
              data.isActive is bool;
     }
 
@@ -478,14 +514,27 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(teacherId) && isSuperAdmin();
     }
 
-    // Courses: Authorized Admins and Email-Verified APPROVED Students only; Super Admin can manage all; Department Admin can manage ONLY their assigned departmentId.
+    // Courses: Super Admin can manage/read all; Department Admin can manage/read ONLY their assigned departmentId with same-department teachers and year/semester assignment; Approved Students can read ONLY active courses matching their department, yearOfStudy, and normalized semester.
     match /courses/{courseId} {
-      allow get, list: if isSignedIn() && (isSuperAdmin() || isDepartmentAdmin() || isApprovedStudent());
+      allow get: if isSignedIn() && (
+        isSuperAdmin() ||
+        (isDepartmentAdmin() && (resource == null || existing().departmentId == currentAdminDoc().departmentId)) ||
+        (isApprovedStudent() && resource != null && isCourseEligibleForStudent(existing(), currentUserDoc()))
+      );
+      allow list: if isSignedIn() && (
+        isSuperAdmin() ||
+        isDepartmentAdminFor(existing().departmentId) ||
+        (isApprovedStudent() && isCourseEligibleForStudent(existing(), currentUserDoc()))
+      );
       allow create: if isSignedIn() &&
                        isValidId(courseId) &&
                        isValidCourse(incoming(), courseId) && (
                          isSuperAdmin() ||
-                         isDepartmentAdminFor(incoming().departmentId)
+                         (
+                           isDepartmentAdminFor(incoming().departmentId) &&
+                           hasValidCourseAssignment(incoming()) &&
+                           teacherBelongsToDepartment(incoming().teacherId, incoming().departmentId)
+                         )
                        );
       allow update: if isSignedIn() &&
                        isValidId(courseId) &&
@@ -493,7 +542,12 @@ service cloud.firestore {
                          isSuperAdmin() ||
                          (
                            isDepartmentAdminFor(existing().departmentId) &&
-                           incoming().departmentId == existing().departmentId
+                           incoming().departmentId == existing().departmentId &&
+                           teacherBelongsToDepartment(incoming().teacherId, existing().departmentId) &&
+                           (
+                             hasValidCourseAssignment(incoming()) ||
+                             incoming().diff(existing()).affectedKeys().hasOnly(['isActive'])
+                           )
                          )
                        );
       allow delete: if isSignedIn() && isValidId(courseId) && isSuperAdmin();
@@ -520,9 +574,13 @@ service cloud.firestore {
                        isApprovedStudent() &&
                        currentUserDoc().departmentId == incoming().departmentId &&
                        exists(/databases/$(database)/documents/courses/$(incoming().courseId)) &&
-                       get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.isActive == true &&
-                       get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.departmentId == incoming().departmentId &&
-                       get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.teacherId == incoming().teacherId;
+                       isCourseEligibleForStudent(
+                         get(/databases/$(database)/documents/courses/$(incoming().courseId)).data,
+                         currentUserDoc()
+                       ) &&
+                       get(/databases/$(database)/documents/courses/$(incoming().courseId)).data.teacherId == incoming().teacherId &&
+                       exists(/databases/$(database)/documents/teachers/$(incoming().teacherId)) &&
+                       get(/databases/$(database)/documents/teachers/$(incoming().teacherId)).data.isActive == true;
 
       // Submitted evaluations are strictly immutable and cannot be modified or deleted.
       allow update, delete: if false;

@@ -141,6 +141,8 @@ class StudentDashboardRepositoryRuleTest : FirestoreEmulatorTestBase() {
               "departmentId" to deptId,
               "semesterId" to semId,
               "academicYear" to "2026/27",
+              "yearOfStudy" to 3,
+              "semester" to "Semester 1",
               "isActive" to true,
             )
           )
@@ -158,6 +160,8 @@ class StudentDashboardRepositoryRuleTest : FirestoreEmulatorTestBase() {
               "departmentId" to deptId,
               "semesterId" to semId,
               "academicYear" to "2026/27",
+              "yearOfStudy" to 3,
+              "semester" to "Semester 1",
               "isActive" to true,
             )
           )

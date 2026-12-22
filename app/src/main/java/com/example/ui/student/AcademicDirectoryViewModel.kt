@@ -139,7 +139,10 @@ class AcademicDirectoryViewModel(
       }
 
       repository
-        .loadAcademicDirectorySnapshot(studentUid = studentProfile.uid)
+        .loadAcademicDirectorySnapshot(
+          studentUid = studentProfile.uid,
+          studentProfile = studentProfile,
+        )
         .onSuccess { snapshot ->
           _uiState.value = AcademicDirectoryUiState.Success(snapshot, isRefreshing = false)
         }
