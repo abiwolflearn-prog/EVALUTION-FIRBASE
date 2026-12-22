@@ -83,6 +83,7 @@ import com.example.data.model.AdminAccountRecord
 import com.example.data.model.Course
 import com.example.data.model.CourseAssignmentOptions
 import com.example.data.model.DepartmentAdminDashboardSummary
+import com.example.data.model.Teacher
 import com.example.data.model.UserProfile
 import com.example.ui.theme.WcuGold500
 import com.example.ui.theme.WcuNavy900
@@ -122,6 +123,8 @@ fun DepartmentAdminDashboardScreen(
   var currentSection by rememberSaveable { mutableStateOf(DepartmentAdminSection.DASHBOARD) }
   var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
   var pendingDeleteStudent by remember { mutableStateOf<UserProfile?>(null) }
+  var pendingDeleteTeacher by remember { mutableStateOf<Teacher?>(null) }
+  var pendingDeleteCourse by remember { mutableStateOf<Course?>(null) }
 
   if (currentSection != DepartmentAdminSection.DASHBOARD) {
     BackHandler { currentSection = DepartmentAdminSection.DASHBOARD }
@@ -169,6 +172,42 @@ fun DepartmentAdminDashboardScreen(
       onConfirm = { reason ->
         viewModel.deleteStudentAsDepartmentAdmin(targetStudent, reason, adminRecord)
         pendingDeleteStudent = null
+      },
+    )
+  }
+
+  pendingDeleteTeacher?.let { targetTeacher ->
+    ConfirmDeleteDialog(
+      title = "Delete or Archive Teacher",
+      recordName = "${targetTeacher.fullName} (${targetTeacher.id} • ${targetTeacher.email})",
+      recordType = "Teacher",
+      impactMessage = "If this teacher has assigned courses or existing evaluations, they will be safely archived (deactivated) so academic references and evaluation history remain intact. Otherwise, their record is permanently deleted. Archived or deleted teachers cannot receive new evaluations.",
+      confirmLabel = "Delete / Archive",
+      isMutating = isMutating,
+      confirmTestTag = "dept_admin_confirm_delete_teacher_button",
+      reasonTestTag = "dept_admin_delete_teacher_reason_input",
+      onDismiss = { pendingDeleteTeacher = null },
+      onConfirm = { reason ->
+        viewModel.deleteTeacherAsDepartmentAdmin(targetTeacher, reason, adminRecord)
+        pendingDeleteTeacher = null
+      },
+    )
+  }
+
+  pendingDeleteCourse?.let { targetCourse ->
+    ConfirmDeleteDialog(
+      title = "Delete or Archive Course",
+      recordName = "${targetCourse.courseCode} — ${targetCourse.courseName} (${targetCourse.id})",
+      recordType = "Course",
+      impactMessage = "If this course has existing evaluations, it will be safely archived (deactivated) so evaluation history remains intact. Otherwise, it is permanently deleted (removing its teacher assignment and student eligibility). Archived or deleted courses cannot receive new evaluations.",
+      confirmLabel = "Delete / Archive",
+      isMutating = isMutating,
+      confirmTestTag = "dept_admin_confirm_delete_course_button",
+      reasonTestTag = "dept_admin_delete_course_reason_input",
+      onDismiss = { pendingDeleteCourse = null },
+      onConfirm = { reason ->
+        viewModel.deleteCourseAsDepartmentAdmin(targetCourse, reason, adminRecord)
+        pendingDeleteCourse = null
       },
     )
   }
@@ -646,6 +685,7 @@ fun DepartmentAdminDashboardScreen(
                         adminRecord = adminRecord,
                       )
                     },
+                    onDeleteTeacher = { target -> pendingDeleteTeacher = target },
                   )
                 }
               }
@@ -676,6 +716,7 @@ fun DepartmentAdminDashboardScreen(
                         adminRecord = adminRecord,
                       )
                     },
+                    onDeleteCourse = { target -> pendingDeleteCourse = target },
                   )
                 }
               }
@@ -927,6 +968,7 @@ private fun DepartmentAdminTeachersSection(
   summary: DepartmentAdminDashboardSummary,
   isMutating: Boolean,
   onSaveTeacher: (String, String, String, String) -> Unit,
+  onDeleteTeacher: (Teacher) -> Unit,
 ) {
   var idInput by rememberSaveable { mutableStateOf("") }
   var nameInput by rememberSaveable { mutableStateOf("") }
@@ -1014,12 +1056,30 @@ private fun DepartmentAdminTeachersSection(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-              Text(teacher.fullName, fontWeight = FontWeight.Bold)
-              Text(
-                "${teacher.specialization} • ${teacher.email} • Active: ${teacher.isActive}",
-                style = MaterialTheme.typography.bodySmall,
-              )
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(teacher.fullName, fontWeight = FontWeight.Bold)
+                Text(
+                  "${teacher.specialization} • ${teacher.email} • Active: ${teacher.isActive}",
+                  style = MaterialTheme.typography.bodySmall,
+                )
+              }
+              OutlinedButton(
+                onClick = { onDeleteTeacher(teacher) },
+                enabled = !isMutating,
+                colors = ButtonDefaults.outlinedButtonColors(
+                  contentColor = MaterialTheme.colorScheme.error,
+                ),
+                modifier = Modifier.testTag("dept_admin_delete_teacher_${teacher.id}"),
+              ) {
+                Text("Delete")
+              }
             }
           }
         }
@@ -1045,6 +1105,7 @@ private fun DepartmentAdminCoursesSection(
     isActive: Boolean,
   ) -> Unit,
   onToggleCourseStatus: (course: Course, isActive: Boolean) -> Unit,
+  onDeleteCourse: (course: Course) -> Unit,
 ) {
   val deptCourses = summary.departmentCourses
   val deptTeachers = summary.departmentTeachers
@@ -1493,27 +1554,34 @@ private fun DepartmentAdminCoursesSection(
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Row(
+                FlowRow(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                   OutlinedButton(
                     onClick = { loadCourseIntoForm(course) },
                     enabled = !isMutating,
-                    modifier = Modifier
-                      .weight(1f)
-                      .testTag("dept_admin_edit_course_${course.id}"),
+                    modifier = Modifier.testTag("dept_admin_edit_course_${course.id}"),
                   ) {
                     Text("Edit")
                   }
                   Button(
                     onClick = { onToggleCourseStatus(course, !course.isActive) },
                     enabled = !isMutating,
-                    modifier = Modifier
-                      .weight(1f)
-                      .testTag("dept_admin_toggle_course_${course.id}"),
+                    modifier = Modifier.testTag("dept_admin_toggle_course_${course.id}"),
                   ) {
                     Text(if (course.isActive) "Deactivate" else "Activate")
+                  }
+                  OutlinedButton(
+                    onClick = { onDeleteCourse(course) },
+                    enabled = !isMutating,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                      contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                    modifier = Modifier.testTag("dept_admin_delete_course_${course.id}"),
+                  ) {
+                    Text("Delete")
                   }
                 }
               }

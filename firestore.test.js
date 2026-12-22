@@ -1658,3 +1658,163 @@ test('31. Admin, Faculty, and Department deletion rules protect Super Admins and
   await assertSucceeds(superDb.collection('faculties').doc(EMPTY_FAC).delete());
 });
 
+test('32. Role-scoped teacher and course deletion blocks cross-dept/unauthorized deletes and prevents evaluating archived or deleted records', async () => {
+  const DEPT_ADMIN_SE_UID = 'del_tc_se_admin';
+  const DEPT_ADMIN_CS_UID = 'del_tc_cs_admin';
+  const STU_SE_UID = 'del_tc_stu_se';
+  const TCH_SE_DEL = 'tch_tc_se_del';
+  const TCH_SE_ARCH = 'tch_tc_se_arch';
+  const TCH_CS = 'tch_tc_cs_001';
+  const TCH_SUP_DEL = 'tch_tc_sup_del';
+  const CRS_SE_DEL = 'crs_tc_se_del';
+  const CRS_SE_ARCH_TCH = 'crs_tc_se_arch_tch';
+  const CRS_SE_ARCH_CRS = 'crs_tc_se_arch_crs';
+  const CRS_CS = 'crs_tc_cs_001';
+  const CRS_SUP_DEL = 'crs_tc_sup_del';
+  const SEM_ID = 'sem_tc_2026_1';
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(ADMIN_UID).set({
+      uid: ADMIN_UID,
+      fullName: 'Super Admin',
+      email: 'super_tc@wcu.edu.et',
+      role: 'super_admin',
+      isActive: true,
+      createdBy: 'system_bootstrap',
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_SE_UID).set({
+      uid: DEPT_ADMIN_SE_UID,
+      fullName: 'SE Admin',
+      email: 'se_tc@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('admins').doc(DEPT_ADMIN_CS_UID).set({
+      uid: DEPT_ADMIN_CS_UID,
+      fullName: 'CS Admin',
+      email: 'cs_tc@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_cs',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('users').doc(STU_SE_UID).set(
+      validStudentPayload(STU_SE_UID, {
+        departmentId: 'dep_se',
+        facultyId: 'fac_eng_tech',
+        yearOfStudy: 3,
+        semester: 'Semester I',
+        registrationStatus: 'APPROVED',
+        isActive: true,
+      })
+    );
+    await db.collection('semesters').doc(SEM_ID).set({
+      id: SEM_ID,
+      name: 'Semester I',
+      academicYear: '2026/27',
+      isActive: true,
+      isEvaluationOpen: true,
+    });
+    const makeTeacher = (id, dept, isActive = true) => ({
+      id,
+      fullName: `Dr. ${id}`,
+      email: `${id}@wcu.edu.et`,
+      profileImage: '',
+      facultyId: 'fac_eng_tech',
+      departmentId: dept,
+      specialization: 'Lecturer',
+      isActive,
+    });
+    await db.collection('teachers').doc(TCH_SE_DEL).set(makeTeacher(TCH_SE_DEL, 'dep_se', true));
+    await db.collection('teachers').doc(TCH_SE_ARCH).set(makeTeacher(TCH_SE_ARCH, 'dep_se', false));
+    await db.collection('teachers').doc(TCH_CS).set(makeTeacher(TCH_CS, 'dep_cs', true));
+    await db.collection('teachers').doc(TCH_SUP_DEL).set(makeTeacher(TCH_SUP_DEL, 'dep_cs', true));
+
+    const makeCourse = (id, teacherId, dept, isActive = true) => ({
+      id,
+      courseCode: id.slice(0, 8).toUpperCase(),
+      courseName: `Course ${id}`,
+      teacherId,
+      departmentId: dept,
+      semesterId: SEM_ID,
+      academicYear: '2026/27',
+      yearOfStudy: 3,
+      semester: 'Semester 1',
+      isActive,
+    });
+    await db.collection('courses').doc(CRS_SE_DEL).set(makeCourse(CRS_SE_DEL, TCH_SE_DEL, 'dep_se', true));
+    await db.collection('courses').doc(CRS_SE_ARCH_TCH).set(makeCourse(CRS_SE_ARCH_TCH, TCH_SE_ARCH, 'dep_se', true));
+    await db.collection('courses').doc(CRS_SE_ARCH_CRS).set(makeCourse(CRS_SE_ARCH_CRS, TCH_CS, 'dep_se', false));
+    await db.collection('courses').doc(CRS_CS).set(makeCourse(CRS_CS, TCH_CS, 'dep_cs', true));
+    await db.collection('courses').doc(CRS_SUP_DEL).set(makeCourse(CRS_SUP_DEL, TCH_SUP_DEL, 'dep_cs', true));
+  });
+
+  const superDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const seDb = testEnv.authenticatedContext(DEPT_ADMIN_SE_UID).firestore();
+  const csDb = testEnv.authenticatedContext(DEPT_ADMIN_CS_UID).firestore();
+  const stuDb = testEnv.authenticatedContext(STU_SE_UID, { email: 'stu_tc@wcu.edu.et', email_verified: true }).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // Unauthorized & cross-department deletes fail
+  await assertFails(unauthDb.collection('teachers').doc(TCH_SE_DEL).delete());
+  await assertFails(unauthDb.collection('courses').doc(CRS_SE_DEL).delete());
+  await assertFails(stuDb.collection('teachers').doc(TCH_SE_DEL).delete());
+  await assertFails(stuDb.collection('courses').doc(CRS_SE_DEL).delete());
+  await assertFails(csDb.collection('teachers').doc(TCH_SE_DEL).delete());
+  await assertFails(csDb.collection('courses').doc(CRS_SE_DEL).delete());
+  await assertFails(seDb.collection('teachers').doc(TCH_CS).delete());
+  await assertFails(seDb.collection('courses').doc(CRS_CS).delete());
+
+  // Cannot submit evaluations for archived teacher or archived course
+  const evalPayload = (teacherId, courseId) => {
+    const q = {};
+    for (let i = 1; i <= 18; i++) q[`q_${i}`] = 4;
+    const c = {};
+    for (let i = 1; i <= 6; i++) c[`cat_${i}`] = 4.0;
+    return {
+      evaluationId: `${STU_SE_UID}_${teacherId}_${courseId}_${SEM_ID}`,
+      studentId: STU_SE_UID,
+      teacherId,
+      courseId,
+      departmentId: 'dep_se',
+      facultyId: 'fac_eng_tech',
+      semesterId: SEM_ID,
+      academicYear: '2026/27',
+      categoryRatings: c,
+      questionRatings: q,
+      overallScore: 4.0,
+      comment: 'Should be rejected',
+      submittedAt: new Date(Date.now() - 1000),
+      status: 'submitted',
+    };
+  };
+  const archTeacherEval = evalPayload(TCH_SE_ARCH, CRS_SE_ARCH_TCH);
+  await assertFails(stuDb.collection('evaluations').doc(archTeacherEval.evaluationId).set(archTeacherEval));
+  const archCourseEval = evalPayload(TCH_CS, CRS_SE_ARCH_CRS);
+  await assertFails(stuDb.collection('evaluations').doc(archCourseEval.evaluationId).set(archCourseEval));
+
+  // Dept Admin CAN delete eligible own-department course & teacher
+  await assertSucceeds(seDb.collection('courses').doc(CRS_SE_DEL).delete());
+  await assertSucceeds(seDb.collection('teachers').doc(TCH_SE_DEL).delete());
+
+  // Cannot submit evaluation for deleted teacher/course
+  const deletedEval = evalPayload(TCH_SE_DEL, CRS_SE_DEL);
+  await assertFails(stuDb.collection('evaluations').doc(deletedEval.evaluationId).set(deletedEval));
+
+  // Super Admin CAN delete eligible course & teacher across departments
+  await assertSucceeds(superDb.collection('courses').doc(CRS_SUP_DEL).delete());
+  await assertSucceeds(superDb.collection('teachers').doc(TCH_SUP_DEL).delete());
+});
+
+

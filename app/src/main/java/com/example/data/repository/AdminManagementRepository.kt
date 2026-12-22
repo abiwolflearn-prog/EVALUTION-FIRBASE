@@ -50,6 +50,16 @@ sealed interface StudentDeleteOutcome {
   data class Archived(val student: UserProfile) : StudentDeleteOutcome
 }
 
+sealed interface TeacherDeleteOutcome {
+  data class Deleted(val teacher: Teacher) : TeacherDeleteOutcome
+  data class Archived(val teacher: Teacher, val preservedReferences: String) : TeacherDeleteOutcome
+}
+
+sealed interface CourseDeleteOutcome {
+  data class Deleted(val course: Course) : CourseDeleteOutcome
+  data class Archived(val course: Course, val preservedReferences: String) : CourseDeleteOutcome
+}
+
 class AdminManagementRepository(
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
@@ -1730,6 +1740,298 @@ class AdminManagementRepository(
   }
 
   /**
+   * Safely deletes or archives a teacher record in `/teachers/{teacherId}`.
+   * - Super Admin: any teacher across departments.
+   * - Department Admin: ONLY teachers assigned to their own `departmentId`.
+   * - Checks assigned courses and existing evaluations; if any exist, safely archives (`isActive = false`)
+   *   instead of permanently deleting so academic references and evaluation history remain intact.
+   * - Archived or deleted teachers are blocked from receiving new evaluations by Firestore Security Rules.
+   */
+  suspend fun deleteOrArchiveTeacher(
+    teacherId: String,
+    adminRecord: AdminAccountRecord,
+    reason: String = "",
+  ): Result<TeacherDeleteOutcome> = runCatching {
+    requireUserId()
+    if (!adminRecord.isActive || (!adminRecord.isSuperAdmin && !adminRecord.isDepartmentAdmin)) {
+      throw SecurityException("Only active authorized administrators can delete or archive teachers.")
+    }
+
+    val cleanTeacherId = teacherId.trim()
+    require(cleanTeacherId.isNotBlank()) { "Teacher ID is required." }
+
+    val docRef = db.collection(COLLECTION_TEACHERS).document(cleanTeacherId)
+    val existing =
+      try {
+        docRef.get().await().toObject(
+          Teacher::class.java,
+          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+        ) ?: throw IllegalStateException("Teacher record '$cleanTeacherId' not found.")
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, docRef.path)
+        throw e
+      }
+
+    val assignedDept = adminRecord.departmentId?.trim().orEmpty()
+    if (adminRecord.isDepartmentAdmin) {
+      if (assignedDept.isBlank() || existing.departmentId != assignedDept) {
+        throw SecurityException(
+          "Department Admin ($assignedDept) can only delete or archive teachers in their assigned department."
+        )
+      }
+    }
+
+    val blockers = mutableListOf<String>()
+    val hasCourses =
+      try {
+        val courseQuery =
+          if (adminRecord.isDepartmentAdmin) {
+            db.collection(COLLECTION_COURSES)
+              .whereEqualTo("departmentId", assignedDept)
+              .whereEqualTo("teacherId", cleanTeacherId)
+              .limit(1)
+          } else {
+            db.collection(COLLECTION_COURSES)
+              .whereEqualTo("teacherId", cleanTeacherId)
+              .limit(1)
+          }
+        !courseQuery.get().await().isEmpty
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.LIST, "$COLLECTION_COURSES?teacherId=$cleanTeacherId")
+        throw e
+      }
+    if (hasCourses) blockers.add("assigned courses")
+
+    val hasEvaluations =
+      try {
+        val evalQuery =
+          if (adminRecord.isDepartmentAdmin) {
+            db.collection(COLLECTION_EVALUATIONS)
+              .whereEqualTo("departmentId", assignedDept)
+              .whereEqualTo("teacherId", cleanTeacherId)
+              .limit(1)
+          } else {
+            db.collection(COLLECTION_EVALUATIONS)
+              .whereEqualTo("teacherId", cleanTeacherId)
+              .limit(1)
+          }
+        !evalQuery.get().await().isEmpty
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.LIST, "$COLLECTION_EVALUATIONS?teacherId=$cleanTeacherId")
+        throw e
+      }
+    if (hasEvaluations) blockers.add("existing evaluations")
+
+    val actorRole =
+      if (adminRecord.isDepartmentAdmin) UserProfile.ROLE_DEPARTMENT_ADMIN
+      else UserProfile.ROLE_SUPER_ADMIN
+    val assignedDeptForLog = if (adminRecord.isDepartmentAdmin) assignedDept else ""
+    val cleanReason = reason.trim().take(250)
+
+    if (blockers.isNotEmpty()) {
+      val refSummary = blockers.joinToString(" and ")
+      if (!existing.isActive) {
+        throw IllegalStateException(
+          "Teacher '${existing.fullName}' ($cleanTeacherId) is already archived and cannot be permanently deleted because of $refSummary."
+        )
+      }
+      try {
+        docRef.update(mapOf("isActive" to false)).await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+        throw e
+      }
+
+      val auditDetails =
+        buildString {
+          append("Archived teacher '${existing.fullName}' ($cleanTeacherId, dept=${existing.departmentId}) to preserve $refSummary")
+          if (cleanReason.isNotBlank()) append(". Reason: $cleanReason")
+        }
+      recordAuditLog(
+        actorRole = actorRole,
+        assignedDepartmentId = assignedDeptForLog,
+        action = ACTION_ARCHIVE_TEACHER,
+        targetCollection = COLLECTION_TEACHERS,
+        targetDocumentId = cleanTeacherId,
+        details = auditDetails,
+      ).onFailure { err ->
+        Log.w(TAG_ADMIN_PROVISION, "Audit log write failed after teacher archive: ${err.message}", err)
+      }
+
+      TeacherDeleteOutcome.Archived(existing.copy(isActive = false), refSummary)
+    } else {
+      try {
+        docRef.delete().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.DELETE, docRef.path)
+        throw e
+      }
+
+      val auditDetails =
+        buildString {
+          append("Deleted teacher '${existing.fullName}' ($cleanTeacherId, dept=${existing.departmentId}); no assigned courses or evaluations existed")
+          if (cleanReason.isNotBlank()) append(". Reason: $cleanReason")
+        }
+      recordAuditLog(
+        actorRole = actorRole,
+        assignedDepartmentId = assignedDeptForLog,
+        action = ACTION_DELETE_TEACHER,
+        targetCollection = COLLECTION_TEACHERS,
+        targetDocumentId = cleanTeacherId,
+        details = auditDetails,
+      ).onFailure { err ->
+        Log.w(TAG_ADMIN_PROVISION, "Audit log write failed after teacher delete: ${err.message}", err)
+      }
+
+      TeacherDeleteOutcome.Deleted(existing)
+    }
+  }
+
+  /**
+   * Safely deletes or archives a course record in `/courses/{courseId}`.
+   * - Super Admin: any course across departments.
+   * - Department Admin: ONLY courses assigned to their own `departmentId`.
+   * - Checks existing evaluations; if any exist, safely archives (`isActive = false`) instead of deleting
+   *   so evaluation history and reports remain intact.
+   * - Archived or deleted courses are blocked from receiving new evaluations by Firestore Security Rules.
+   */
+  suspend fun deleteOrArchiveCourse(
+    courseId: String,
+    adminRecord: AdminAccountRecord,
+    reason: String = "",
+  ): Result<CourseDeleteOutcome> = runCatching {
+    requireUserId()
+    if (!adminRecord.isActive || (!adminRecord.isSuperAdmin && !adminRecord.isDepartmentAdmin)) {
+      throw SecurityException("Only active authorized administrators can delete or archive courses.")
+    }
+
+    val cleanCourseId = courseId.trim()
+    require(cleanCourseId.isNotBlank()) { "Course ID is required." }
+
+    val docRef = db.collection(COLLECTION_COURSES).document(cleanCourseId)
+    val existing =
+      try {
+        docRef.get().await().toObject(
+          Course::class.java,
+          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+        ) ?: throw IllegalStateException("Course record '$cleanCourseId' not found.")
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, docRef.path)
+        throw e
+      }
+
+    val assignedDept = adminRecord.departmentId?.trim().orEmpty()
+    if (adminRecord.isDepartmentAdmin) {
+      if (assignedDept.isBlank() || existing.departmentId != assignedDept) {
+        throw SecurityException(
+          "Department Admin ($assignedDept) can only delete or archive courses in their assigned department."
+        )
+      }
+    }
+
+    val hasEvaluations =
+      try {
+        val evalQuery =
+          if (adminRecord.isDepartmentAdmin) {
+            db.collection(COLLECTION_EVALUATIONS)
+              .whereEqualTo("departmentId", assignedDept)
+              .whereEqualTo("courseId", cleanCourseId)
+              .limit(1)
+          } else {
+            db.collection(COLLECTION_EVALUATIONS)
+              .whereEqualTo("courseId", cleanCourseId)
+              .limit(1)
+          }
+        !evalQuery.get().await().isEmpty
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.LIST, "$COLLECTION_EVALUATIONS?courseId=$cleanCourseId")
+        throw e
+      }
+
+    val actorRole =
+      if (adminRecord.isDepartmentAdmin) UserProfile.ROLE_DEPARTMENT_ADMIN
+      else UserProfile.ROLE_SUPER_ADMIN
+    val assignedDeptForLog = if (adminRecord.isDepartmentAdmin) assignedDept else ""
+    val cleanReason = reason.trim().take(250)
+
+    if (hasEvaluations) {
+      val refSummary = "existing evaluations"
+      if (!existing.isActive) {
+        throw IllegalStateException(
+          "Course '${existing.courseCode} — ${existing.courseName}' ($cleanCourseId) is already archived and cannot be permanently deleted because of $refSummary."
+        )
+      }
+      try {
+        docRef.update(mapOf("isActive" to false)).await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+        throw e
+      }
+
+      val auditDetails =
+        buildString {
+          append("Archived course '${existing.courseCode} — ${existing.courseName}' ($cleanCourseId, dept=${existing.departmentId}, teacher=${existing.teacherId}) to preserve $refSummary")
+          if (cleanReason.isNotBlank()) append(". Reason: $cleanReason")
+        }
+      recordAuditLog(
+        actorRole = actorRole,
+        assignedDepartmentId = assignedDeptForLog,
+        action = ACTION_ARCHIVE_COURSE,
+        targetCollection = COLLECTION_COURSES,
+        targetDocumentId = cleanCourseId,
+        details = auditDetails,
+      ).onFailure { err ->
+        Log.w(TAG_ADMIN_PROVISION, "Audit log write failed after course archive: ${err.message}", err)
+      }
+
+      CourseDeleteOutcome.Archived(existing.copy(isActive = false), refSummary)
+    } else {
+      try {
+        docRef.delete().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.DELETE, docRef.path)
+        throw e
+      }
+
+      val auditDetails =
+        buildString {
+          append("Deleted course '${existing.courseCode} — ${existing.courseName}' ($cleanCourseId, dept=${existing.departmentId}, teacher=${existing.teacherId}); no evaluations existed")
+          if (cleanReason.isNotBlank()) append(". Reason: $cleanReason")
+        }
+      recordAuditLog(
+        actorRole = actorRole,
+        assignedDepartmentId = assignedDeptForLog,
+        action = ACTION_DELETE_COURSE,
+        targetCollection = COLLECTION_COURSES,
+        targetDocumentId = cleanCourseId,
+        details = auditDetails,
+      ).onFailure { err ->
+        Log.w(TAG_ADMIN_PROVISION, "Audit log write failed after course delete: ${err.message}", err)
+      }
+
+      CourseDeleteOutcome.Deleted(existing)
+    }
+  }
+
+  /**
    * Loads the university-wide Super Admin Dashboard summary from Cloud Firestore.
    * Requires Super Admin privileges.
    */
@@ -2330,6 +2632,10 @@ class AdminManagementRepository(
     const val ACTION_DELETE_DEPARTMENT_ADMIN = "DELETE_DEPARTMENT_ADMIN"
     const val ACTION_DELETE_STUDENT = "DELETE_STUDENT"
     const val ACTION_ARCHIVE_STUDENT = "ARCHIVE_STUDENT"
+    const val ACTION_DELETE_TEACHER = "DELETE_TEACHER"
+    const val ACTION_ARCHIVE_TEACHER = "ARCHIVE_TEACHER"
+    const val ACTION_DELETE_COURSE = "DELETE_COURSE"
+    const val ACTION_ARCHIVE_COURSE = "ARCHIVE_COURSE"
     private const val TAG_ADMIN_PROVISION = "AdminProvision"
 
     fun classifyRating(score: Double, evaluationCount: Int): String {

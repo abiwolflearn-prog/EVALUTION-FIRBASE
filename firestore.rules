@@ -543,7 +543,10 @@ service cloud.firestore {
                            incoming().facultyId == existing().facultyId
                          )
                        );
-      allow delete: if isSignedIn() && isValidId(teacherId) && isSuperAdmin();
+      allow delete: if isSignedIn() && isValidId(teacherId) && (
+        isSuperAdmin() ||
+        isDepartmentAdminFor(existing().departmentId)
+      );
     }
 
     // Courses: Super Admin can manage/read all; Department Admin can manage/read ONLY their assigned departmentId with same-department teachers and year/semester assignment; Approved Students can read ONLY active courses matching their department, yearOfStudy, and normalized semester.
@@ -582,7 +585,10 @@ service cloud.firestore {
                            )
                          )
                        );
-      allow delete: if isSignedIn() && isValidId(courseId) && isSuperAdmin();
+      allow delete: if isSignedIn() && isValidId(courseId) && (
+        isSuperAdmin() ||
+        isDepartmentAdminFor(existing().departmentId)
+      );
     }
 
     // 8. Teacher Evaluations Collection (/evaluations/{evaluationId})

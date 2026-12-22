@@ -22,7 +22,9 @@ import com.example.data.model.Teacher
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuDemoDataProvider
 import com.example.data.repository.AdminManagementRepository
+import com.example.data.repository.CourseDeleteOutcome
 import com.example.data.repository.StudentDeleteOutcome
+import com.example.data.repository.TeacherDeleteOutcome
 import com.google.firebase.firestore.FirebaseFirestore
 import java.io.File
 import java.util.UUID
@@ -1002,6 +1004,170 @@ class AdminManagementViewModel(
           _isMutating.value = false
           _actionBanner.value =
             true to (error.message ?: error.localizedMessage ?: "Failed to delete or archive student.")
+        }
+    }
+  }
+
+  fun deleteTeacherAsSuperAdmin(
+    teacher: Teacher,
+    reason: String,
+    adminProfile: UserProfile,
+    adminRecord: AdminAccountRecord,
+  ) {
+    viewModelScope.launch {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+        val blockers = buildList {
+          if (demoCourses.any { it.teacherId == teacher.id }) add("assigned courses")
+        }
+        if (blockers.isNotEmpty()) {
+          demoTeachers = demoTeachers.map { if (it.id == teacher.id) it.copy(isActive = false) else it }
+          _actionBanner.value =
+            false to "Archived teacher '${teacher.fullName}' (${teacher.id}) to preserve ${blockers.joinToString(" and ")}."
+        } else {
+          demoTeachers = demoTeachers.filterNot { it.id == teacher.id }
+          _actionBanner.value = false to "Deleted teacher '${teacher.fullName}' (${teacher.id})."
+        }
+        loadSuperAdminDashboard(adminProfile)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteOrArchiveTeacher(teacher.id, adminRecord, reason)
+        .onSuccess { outcome ->
+          _isMutating.value = false
+          _actionBanner.value =
+            when (outcome) {
+              is TeacherDeleteOutcome.Deleted ->
+                false to "Deleted teacher '${outcome.teacher.fullName}' (${outcome.teacher.id})."
+              is TeacherDeleteOutcome.Archived ->
+                false to "Archived teacher '${outcome.teacher.fullName}' (${outcome.teacher.id}) to preserve ${outcome.preservedReferences}. They can no longer receive new evaluations."
+            }
+          loadSuperAdminDashboard(adminProfile)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete or archive teacher.")
+        }
+    }
+  }
+
+  fun deleteTeacherAsDepartmentAdmin(
+    teacher: Teacher,
+    reason: String,
+    adminRecord: AdminAccountRecord,
+  ) {
+    viewModelScope.launch {
+      val deptId = adminRecord.departmentId.orEmpty()
+      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
+        val blockers = buildList {
+          if (demoCourses.any { it.departmentId == deptId && it.teacherId == teacher.id }) add("assigned courses")
+        }
+        if (blockers.isNotEmpty()) {
+          demoTeachers = demoTeachers.map {
+            if (it.id == teacher.id && it.departmentId == deptId) it.copy(isActive = false) else it
+          }
+          _actionBanner.value =
+            false to "Archived teacher '${teacher.fullName}' (${teacher.id}) to preserve ${blockers.joinToString(" and ")}."
+        } else {
+          demoTeachers = demoTeachers.filterNot { it.id == teacher.id && it.departmentId == deptId }
+          _actionBanner.value = false to "Deleted teacher '${teacher.fullName}' (${teacher.id})."
+        }
+        loadDepartmentAdminDashboard(adminRecord)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteOrArchiveTeacher(teacher.id, adminRecord, reason)
+        .onSuccess { outcome ->
+          _isMutating.value = false
+          _actionBanner.value =
+            when (outcome) {
+              is TeacherDeleteOutcome.Deleted ->
+                false to "Deleted teacher '${outcome.teacher.fullName}' (${outcome.teacher.id})."
+              is TeacherDeleteOutcome.Archived ->
+                false to "Archived teacher '${outcome.teacher.fullName}' (${outcome.teacher.id}) to preserve ${outcome.preservedReferences}. They can no longer receive new evaluations."
+            }
+          loadDepartmentAdminDashboard(adminRecord)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete or archive teacher.")
+        }
+    }
+  }
+
+  fun deleteCourseAsSuperAdmin(
+    course: Course,
+    reason: String,
+    adminProfile: UserProfile,
+    adminRecord: AdminAccountRecord,
+  ) {
+    viewModelScope.launch {
+      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
+        demoCourses = demoCourses.filterNot { it.id == course.id }
+        _actionBanner.value = false to "Deleted course '${course.courseCode} — ${course.courseName}'."
+        loadSuperAdminDashboard(adminProfile)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteOrArchiveCourse(course.id, adminRecord, reason)
+        .onSuccess { outcome ->
+          _isMutating.value = false
+          _actionBanner.value =
+            when (outcome) {
+              is CourseDeleteOutcome.Deleted ->
+                false to "Deleted course '${outcome.course.courseCode} — ${outcome.course.courseName}'."
+              is CourseDeleteOutcome.Archived ->
+                false to "Archived course '${outcome.course.courseCode} — ${outcome.course.courseName}' to preserve ${outcome.preservedReferences}. It can no longer receive new evaluations."
+            }
+          loadSuperAdminDashboard(adminProfile)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete or archive course.")
+        }
+    }
+  }
+
+  fun deleteCourseAsDepartmentAdmin(
+    course: Course,
+    reason: String,
+    adminRecord: AdminAccountRecord,
+  ) {
+    viewModelScope.launch {
+      val deptId = adminRecord.departmentId.orEmpty()
+      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
+        demoCourses = demoCourses.filterNot { it.id == course.id && it.departmentId == deptId }
+        _actionBanner.value = false to "Deleted course '${course.courseCode} — ${course.courseName}'."
+        loadDepartmentAdminDashboard(adminRecord)
+        return@launch
+      }
+
+      _isMutating.value = true
+      _actionBanner.value = null
+      repository.deleteOrArchiveCourse(course.id, adminRecord, reason)
+        .onSuccess { outcome ->
+          _isMutating.value = false
+          _actionBanner.value =
+            when (outcome) {
+              is CourseDeleteOutcome.Deleted ->
+                false to "Deleted course '${outcome.course.courseCode} — ${outcome.course.courseName}'."
+              is CourseDeleteOutcome.Archived ->
+                false to "Archived course '${outcome.course.courseCode} — ${outcome.course.courseName}' to preserve ${outcome.preservedReferences}. It can no longer receive new evaluations."
+            }
+          loadDepartmentAdminDashboard(adminRecord)
+        }
+        .onFailure { error ->
+          _isMutating.value = false
+          _actionBanner.value =
+            true to (error.message ?: error.localizedMessage ?: "Failed to delete or archive course.")
         }
     }
   }

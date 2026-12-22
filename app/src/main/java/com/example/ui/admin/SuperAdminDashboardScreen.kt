@@ -95,9 +95,11 @@ import com.example.R
 import com.example.WcuUniversityBanner
 import com.example.data.export.EvaluationReportExporter
 import com.example.data.model.AdminAccountRecord
+import com.example.data.model.Course
 import com.example.data.model.Department
 import com.example.data.model.Faculty
 import com.example.data.model.SuperAdminDashboardSummary
+import com.example.data.model.Teacher
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuAcademicCatalogFallback
 import com.example.data.model.WcuDemoDataProvider
@@ -152,6 +154,8 @@ fun SuperAdminDashboardScreen(
   var pendingDeleteFaculty by remember { mutableStateOf<Faculty?>(null) }
   var pendingDeleteDepartment by remember { mutableStateOf<Department?>(null) }
   var pendingDeleteStudent by remember { mutableStateOf<UserProfile?>(null) }
+  var pendingDeleteTeacher by remember { mutableStateOf<Teacher?>(null) }
+  var pendingDeleteCourse by remember { mutableStateOf<Course?>(null) }
 
   if (currentSection != SuperAdminSection.DASHBOARD) {
     BackHandler { currentSection = SuperAdminSection.DASHBOARD }
@@ -291,6 +295,42 @@ fun SuperAdminDashboardScreen(
       onConfirm = { reason ->
         viewModel.deleteStudentAsSuperAdmin(targetStudent, reason, profile, adminRecord)
         pendingDeleteStudent = null
+      },
+    )
+  }
+
+  pendingDeleteTeacher?.let { targetTeacher ->
+    ConfirmDeleteDialog(
+      title = "Delete or Archive Teacher",
+      recordName = "${targetTeacher.fullName} (${targetTeacher.id} • ${targetTeacher.email})",
+      recordType = "Teacher",
+      impactMessage = "If this teacher has assigned courses or existing evaluations, they will be safely archived (deactivated) so academic references and evaluation history remain intact. Otherwise, their record is permanently deleted. Archived or deleted teachers cannot receive new evaluations.",
+      confirmLabel = "Delete / Archive",
+      isMutating = isMutating,
+      confirmTestTag = "super_admin_confirm_delete_teacher_button",
+      reasonTestTag = "super_admin_delete_teacher_reason_input",
+      onDismiss = { pendingDeleteTeacher = null },
+      onConfirm = { reason ->
+        viewModel.deleteTeacherAsSuperAdmin(targetTeacher, reason, profile, adminRecord)
+        pendingDeleteTeacher = null
+      },
+    )
+  }
+
+  pendingDeleteCourse?.let { targetCourse ->
+    ConfirmDeleteDialog(
+      title = "Delete or Archive Course",
+      recordName = "${targetCourse.courseCode} — ${targetCourse.courseName} (${targetCourse.id})",
+      recordType = "Course",
+      impactMessage = "If this course has existing evaluations, it will be safely archived (deactivated) so evaluation history remains intact. Otherwise, it is permanently deleted (removing its teacher assignment and student eligibility). Archived or deleted courses cannot receive new evaluations.",
+      confirmLabel = "Delete / Archive",
+      isMutating = isMutating,
+      confirmTestTag = "super_admin_confirm_delete_course_button",
+      reasonTestTag = "super_admin_delete_course_reason_input",
+      onDismiss = { pendingDeleteCourse = null },
+      onConfirm = { reason ->
+        viewModel.deleteCourseAsSuperAdmin(targetCourse, reason, profile, adminRecord)
+        pendingDeleteCourse = null
       },
     )
   }
@@ -904,34 +944,47 @@ fun SuperAdminDashboardScreen(
                           shape = RoundedCornerShape(12.dp),
                           modifier = Modifier.fillMaxWidth(),
                         ) {
-                          Row(
+                          Column(
                             modifier = Modifier.padding(12.dp).fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                           ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                              Text(teacher.fullName, fontWeight = FontWeight.Bold)
-                              Text(
-                                "${teacher.specialization} • Dept: ${teacher.departmentId} • Active: ${teacher.isActive}",
-                                style = MaterialTheme.typography.bodySmall,
-                              )
-                            }
-                            OutlinedButton(
-                              onClick = {
-                                viewModel.saveTeacherAsSuperAdmin(
-                                  teacherId = teacher.id,
-                                  fullName = teacher.fullName,
-                                  email = teacher.email,
-                                  facultyId = teacher.facultyId,
-                                  departmentId = teacher.departmentId,
-                                  specialization = teacher.specialization,
-                                  isActive = !teacher.isActive,
-                                  adminProfile = profile,
-                                )
-                              },
-                              enabled = !isMutating,
+                            Text(teacher.fullName, fontWeight = FontWeight.Bold)
+                            Text(
+                              "${teacher.specialization} • Dept: ${teacher.departmentId} • Active: ${teacher.isActive}",
+                              style = MaterialTheme.typography.bodySmall,
+                            )
+                            FlowRow(
+                              horizontalArrangement = Arrangement.spacedBy(8.dp),
+                              verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                              Text(if (teacher.isActive) "Deactivate" else "Activate")
+                              OutlinedButton(
+                                onClick = {
+                                  viewModel.saveTeacherAsSuperAdmin(
+                                    teacherId = teacher.id,
+                                    fullName = teacher.fullName,
+                                    email = teacher.email,
+                                    facultyId = teacher.facultyId,
+                                    departmentId = teacher.departmentId,
+                                    specialization = teacher.specialization,
+                                    isActive = !teacher.isActive,
+                                    adminProfile = profile,
+                                  )
+                                },
+                                enabled = !isMutating,
+                                modifier = Modifier.testTag("super_admin_toggle_teacher_${teacher.id}"),
+                              ) {
+                                Text(if (teacher.isActive) "Deactivate" else "Activate")
+                              }
+                              OutlinedButton(
+                                onClick = { pendingDeleteTeacher = teacher },
+                                enabled = !isMutating,
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                  contentColor = MaterialTheme.colorScheme.error,
+                                ),
+                                modifier = Modifier.testTag("super_admin_delete_teacher_${teacher.id}"),
+                              ) {
+                                Text("Delete")
+                              }
                             }
                           }
                         }
@@ -1055,15 +1108,33 @@ fun SuperAdminDashboardScreen(
                           shape = RoundedCornerShape(12.dp),
                           modifier = Modifier.fillMaxWidth(),
                         ) {
-                          Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                              "${course.courseCode} — ${course.courseName}",
-                              fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                              "Dept: ${course.departmentId} • Teacher: ${course.teacherId} • ${course.academicYear}",
-                              style = MaterialTheme.typography.bodySmall,
-                            )
+                          Row(
+                            modifier = Modifier
+                              .fillMaxWidth()
+                              .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                          ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                              Text(
+                                "${course.courseCode} — ${course.courseName}",
+                                fontWeight = FontWeight.Bold,
+                              )
+                              Text(
+                                "Dept: ${course.departmentId} • Teacher: ${course.teacherId} • ${course.academicYear} • Active: ${course.isActive}",
+                                style = MaterialTheme.typography.bodySmall,
+                              )
+                            }
+                            OutlinedButton(
+                              onClick = { pendingDeleteCourse = course },
+                              enabled = !isMutating,
+                              colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                              ),
+                              modifier = Modifier.testTag("super_admin_delete_course_${course.id}"),
+                            ) {
+                              Text("Delete")
+                            }
                           }
                         }
                       }

@@ -978,6 +978,123 @@ class AdminHierarchyRuleTest : FirestoreEmulatorTestBase() {
       assertFalse(firestore.collection("faculties").document(emptyFacId).get().await().exists())
     }
 
+  @Test
+  fun `19 safe teacher and course delete or archive preserves evaluation history and blocks new evaluations`() =
+    runBlocking {
+      val suffix = UUID.randomUUID().toString().take(6)
+      val facId = "fac_tc_$suffix"
+      val deptSeId = "dep_se_tc_$suffix"
+      val deptCsId = "dep_cs_tc_$suffix"
+      val semId = "sem_tc_$suffix"
+
+      val tchSeFree = "tch_free_se_$suffix"
+      val tchSeUsed = "tch_used_se_$suffix"
+      val tchCsFree = "tch_free_cs_$suffix"
+      val tchSupFree = "tch_free_sup_$suffix"
+      val crsSeFree = "crs_free_se_$suffix"
+      val crsSeUsed = "crs_used_se_$suffix"
+      val crsCsFree = "crs_free_cs_$suffix"
+      val crsSupFree = "crs_free_sup_$suffix"
+
+      val deptAdminSeEmail = "dept_se_tc_$suffix@wcu.edu.et"
+      val deptAdminSeUid = signInVerifiedTestUser(deptAdminSeEmail)
+      val stuSeEmail = "stu_se_tc_$suffix@wcu.edu.et"
+      val stuSeUid = signInVerifiedTestUser(stuSeEmail)
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val adminRepo = AdminManagementRepository(firestore, auth)
+      val userRepo = UserProfileRepository(firestore, auth)
+      val studentRepo = StudentDashboardRepository(firestore, auth)
+      val superAdminRecord =
+        checkNotNull(withTimeout(DEFAULT_TIMEOUT_MS) { userRepo.resolveAdminAccountRecord().getOrThrow() })
+
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.upsertFaculty(facId, "Engineering TC", "CET").getOrThrow()
+        adminRepo.upsertDepartment(deptSeId, "SE TC", facId, "SE").getOrThrow()
+        adminRepo.upsertDepartment(deptCsId, "CS TC", facId, "CS").getOrThrow()
+        adminRepo.upsertSemester(semId, "Semester I", "2026/27", true, true).getOrThrow()
+        adminRepo.createDepartmentAdminAccount(deptAdminSeUid, "SE Head TC", deptAdminSeEmail, facId, deptSeId).getOrThrow()
+
+        adminRepo.upsertTeacher(tchSeFree, "Free SE Teacher", "free_se_$suffix@wcu.edu.et", facId, deptSeId, "SE", true, UserProfile.ROLE_SUPER_ADMIN, "").getOrThrow()
+        adminRepo.upsertTeacher(tchSeUsed, "Used SE Teacher", "used_se_$suffix@wcu.edu.et", facId, deptSeId, "SE", true, UserProfile.ROLE_SUPER_ADMIN, "").getOrThrow()
+        adminRepo.upsertTeacher(tchCsFree, "Free CS Teacher", "free_cs_$suffix@wcu.edu.et", facId, deptCsId, "CS", true, UserProfile.ROLE_SUPER_ADMIN, "").getOrThrow()
+        adminRepo.upsertTeacher(tchSupFree, "Sup Free Teacher", "free_sup_$suffix@wcu.edu.et", facId, deptCsId, "CS", true, UserProfile.ROLE_SUPER_ADMIN, "").getOrThrow()
+
+        adminRepo.upsertCourse(crsSeFree, "SE201", "Unused Course", tchSeFree, deptSeId, semId, "2026/27", true, UserProfile.ROLE_SUPER_ADMIN, "", 3, "Semester I").getOrThrow()
+        adminRepo.upsertCourse(crsSeUsed, "SE202", "Evaluated Course", tchSeUsed, deptSeId, semId, "2026/27", true, UserProfile.ROLE_SUPER_ADMIN, "", 3, "Semester I").getOrThrow()
+        adminRepo.upsertCourse(crsCsFree, "CS201", "CS Course", tchCsFree, deptCsId, semId, "2026/27", true, UserProfile.ROLE_SUPER_ADMIN, "", 3, "Semester I").getOrThrow()
+        adminRepo.upsertCourse(crsSupFree, "CS202", "Sup Course", tchSupFree, deptCsId, semId, "2026/27", true, UserProfile.ROLE_SUPER_ADMIN, "", 3, "Semester I").getOrThrow()
+      }
+
+      // Register & approve SE student, submit evaluation for (tchSeUsed, crsSeUsed)
+      signInVerifiedTestUser(stuSeEmail)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        userRepo.createStudentProfile("Eval Student TC", stuSeEmail, "WCU/8811/16", facId, deptSeId, 3, "2026/27", "Semester I").getOrThrow()
+      }
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      withTimeout(DEFAULT_TIMEOUT_MS) {
+        adminRepo.reviewStudentAcademicRegistration(stuSeUid, true, "", superAdminRecord).getOrThrow()
+      }
+      signInVerifiedTestUser(stuSeEmail)
+      val evalId =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          studentRepo.submitTeacherEvaluation(
+            studentUid = stuSeUid,
+            teacherId = tchSeUsed,
+            courseId = crsSeUsed,
+            questionRatings = (1..18).associate { "q_$it" to 5 },
+            comment = "Must remain intact",
+          ).getOrThrow().evaluationId
+        }
+
+      // Dept Admin (SE): blocked cross-dept deletes; deletes free own-dept course & teacher; archives used own-dept course & teacher
+      signInVerifiedTestUser(deptAdminSeEmail)
+      val seAdminRecord =
+        checkNotNull(withTimeout(DEFAULT_TIMEOUT_MS) { userRepo.resolveAdminAccountRecord().getOrThrow() })
+
+      assertTrue(withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteOrArchiveTeacher(tchCsFree, seAdminRecord, "cross dept") }.isFailure)
+      assertTrue(withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteOrArchiveCourse(crsCsFree, seAdminRecord, "cross dept") }.isFailure)
+
+      val delFreeCrs = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteOrArchiveCourse(crsSeFree, seAdminRecord, "cancelled").getOrThrow() }
+      assertTrue(delFreeCrs is CourseDeleteOutcome.Deleted)
+      val delFreeTch = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteOrArchiveTeacher(tchSeFree, seAdminRecord, "left").getOrThrow() }
+      assertTrue(delFreeTch is TeacherDeleteOutcome.Deleted)
+
+      val archUsedCrs = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteOrArchiveCourse(crsSeUsed, seAdminRecord, "retired").getOrThrow() }
+      assertTrue(archUsedCrs is CourseDeleteOutcome.Archived)
+      val archUsedTch = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteOrArchiveTeacher(tchSeUsed, seAdminRecord, "retired").getOrThrow() }
+      assertTrue(archUsedTch is TeacherDeleteOutcome.Archived)
+
+      // Evaluation history remains intact
+      assertTrue(firestore.collection("evaluations").document(evalId).get().await().exists())
+
+      // Verify student CANNOT submit new evaluations for archived teacher/course
+      signInVerifiedTestUser(stuSeEmail)
+      val retryEval =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          studentRepo.submitTeacherEvaluation(
+            studentUid = stuSeUid,
+            teacherId = tchSeUsed,
+            courseId = crsSeUsed,
+            questionRatings = (1..18).associate { "q_$it" to 4 },
+            comment = "Should fail",
+          )
+        }
+      assertTrue("Archived teacher and course must reject new evaluations", retryEval.isFailure)
+
+      // Super Admin: delete eligible course & teacher across departments
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      assertFalse(firestore.collection("courses").document(crsSeFree).get().await().exists())
+      assertFalse(firestore.collection("teachers").document(tchSeFree).get().await().exists())
+      assertEquals(false, firestore.collection("courses").document(crsSeUsed).get().await().getBoolean("isActive"))
+      assertEquals(false, firestore.collection("teachers").document(tchSeUsed).get().await().getBoolean("isActive"))
+
+      val supDelCrs = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteOrArchiveCourse(crsSupFree, superAdminRecord, "cleanup").getOrThrow() }
+      assertTrue(supDelCrs is CourseDeleteOutcome.Deleted)
+      val supDelTch = withTimeout(DEFAULT_TIMEOUT_MS) { adminRepo.deleteOrArchiveTeacher(tchSupFree, superAdminRecord, "cleanup").getOrThrow() }
+      assertTrue(supDelTch is TeacherDeleteOutcome.Deleted)
+    }
+
   private companion object {
     const val DEFAULT_TIMEOUT_MS = 5000L
   }
