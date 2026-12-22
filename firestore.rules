@@ -71,9 +71,10 @@ service cloud.firestore {
 
     function isWcuUniversityEmail(email) {
       return email is string &&
-        email.size() >= 12 &&
+        email.size() >= 11 &&
         email.size() <= 160 &&
-        email.lower().matches('^[^\\s@]+@wcu\\.edu\\.et$');
+        !email.matches('.*\\.\\..*') &&
+        email.lower().matches('^[a-z0-9](?:[a-z0-9._+-]*[a-z0-9])?@(wcu\\.edu\\.et|gmail\\.com)$');
     }
 
     function isValidRegistrationStatus(status) {

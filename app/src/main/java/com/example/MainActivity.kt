@@ -425,7 +425,7 @@ fun StudentEmailVerificationGateScreen(
 
         item {
           WcuUniversityBanner(
-            title = "Confirm Your @wcu.edu.et Email",
+            title = "Confirm Your Student Email",
             subtitle = "Verify email ownership before accessing your Student Dashboard",
           )
         }
@@ -1412,7 +1412,7 @@ fun LoginPreviewScreen(
         subtitle = if (selectedRole == UserProfile.ROLE_ADMIN) {
           stringResource(R.string.admin_login_subtitle)
         } else {
-          "Sign in with your Wachemo University Email (@wcu.edu.et) & Password"
+          "Sign in with your @wcu.edu.et or @gmail.com Email & Password"
         },
       )
     }
@@ -1615,8 +1615,8 @@ fun LoginPreviewScreen(
             OutlinedTextField(
               value = studentEmail,
               onValueChange = { studentEmail = it },
-              label = { Text("Wachemo University Email") },
-              placeholder = { Text("student.name@wcu.edu.et") },
+              label = { Text("Student Email (@wcu.edu.et or @gmail.com)") },
+              placeholder = { Text("student.name@wcu.edu.et or @gmail.com") },
               singleLine = true,
               keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
               modifier = Modifier
@@ -1696,7 +1696,7 @@ fun LoginPreviewScreen(
             .testTag("login_go_to_register_button"),
           shape = RoundedCornerShape(12.dp),
         ) {
-          Text("Create New Student Account (@wcu.edu.et)")
+          Text("Create New Student Account")
         }
       }
     }
@@ -1753,7 +1753,7 @@ fun RegisterPreviewScreen(
     item {
       WcuUniversityBanner(
         title = "Student Account Registration",
-        subtitle = "Email & Password Registration (@wcu.edu.et) • Admin Approval Required",
+        subtitle = "Email & Password (@wcu.edu.et or @gmail.com) • Admin Approval Required",
       )
     }
 
@@ -1776,7 +1776,7 @@ fun RegisterPreviewScreen(
         shape = RoundedCornerShape(12.dp),
       ) {
         Text(
-          text = "Students register using official @wcu.edu.et email and password only. After verifying your email, your academic details remain PENDING until an authorized administrator approves them.",
+          text = "Students register using a valid @wcu.edu.et or @gmail.com email and password. After verifying your email, your academic details remain PENDING until an authorized administrator approves them.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSecondaryContainer,
           modifier = Modifier.padding(14.dp),
@@ -1814,8 +1814,8 @@ fun RegisterPreviewScreen(
             value = email,
             onValueChange = { if (onboardingState == null) email = it },
             readOnly = onboardingState != null,
-            label = { Text("Wachemo University Email (@wcu.edu.et)") },
-            placeholder = { Text("student.name@wcu.edu.et") },
+            label = { Text("Student Email (@wcu.edu.et or @gmail.com)") },
+            placeholder = { Text("student.name@wcu.edu.et or @gmail.com") },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
             modifier = Modifier
@@ -2140,7 +2140,7 @@ fun ForgotPasswordPreviewScreen(
                 if (isAdminPortal) {
                   stringResource(R.string.admin_email_placeholder)
                 } else {
-                  "student.name@wcu.edu.et"
+                  "student.name@wcu.edu.et or @gmail.com"
                 },
               )
             },

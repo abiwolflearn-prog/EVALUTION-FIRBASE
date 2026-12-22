@@ -145,7 +145,7 @@ fun AuthNavigationGraph(
                 when (currentRoute) {
                   WcuRoutes.ROUTE_WELCOME -> "Role Selection • Student, Dept Admin & Super Admin"
                   WcuRoutes.ROUTE_LOGIN -> "Firebase Email & Password Authentication"
-                  WcuRoutes.ROUTE_STUDENT_REGISTRATION -> "@wcu.edu.et Email Registration"
+                  WcuRoutes.ROUTE_STUDENT_REGISTRATION -> "@wcu.edu.et or @gmail.com Registration"
                   WcuRoutes.ROUTE_FORGOT_PASSWORD -> "Firebase Password Recovery"
                   else -> "Zero-Trust Firestore Security Rules"
                 },

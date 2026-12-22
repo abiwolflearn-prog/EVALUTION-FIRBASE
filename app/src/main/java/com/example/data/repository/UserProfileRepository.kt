@@ -41,7 +41,7 @@ class UserProfileRepository(
   /**
    * Creates a verified student profile in `/users/{uid}`.
    * Enforces:
-   * - Official Wachemo University email ending in `@wcu.edu.et`
+   * - Valid Wachemo University (`@wcu.edu.et`) or Gmail (`@gmail.com`) student email
    * - `role = "student"` on client registration — never allows self-assigned admin privileges
    * - `registrationStatus = "PENDING"` by default — students cannot self-approve
    */
@@ -63,8 +63,8 @@ class UserProfileRepository(
     val trimmedSemester = semester.trim()
 
     require(trimmedName.length >= 2) { "Full name must be at least 2 characters." }
-    require(UserProfile.isWcuUniversityEmail(trimmedEmail)) {
-      "Only official Wachemo University email addresses ending in @wcu.edu.et are accepted."
+    require(UserProfile.isAllowedStudentEmail(trimmedEmail)) {
+      "Only valid @wcu.edu.et or @gmail.com email addresses are accepted for student registration."
     }
     require(normalizedStudentId.startsWith("WCU/") || normalizedStudentId.startsWith("WCU-")) {
       "Student ID must follow official WCU format (e.g., WCU/1420/16)."

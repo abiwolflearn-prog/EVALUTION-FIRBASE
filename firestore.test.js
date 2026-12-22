@@ -311,6 +311,16 @@ test('12. Phase 3A: Evaluation submission enforces department eligibility, compo
         registrationStatus: 'APPROVED',
       })
     );
+    await db.collection('teachers').doc('tch_01').set({
+      id: 'tch_01',
+      fullName: 'Dr. Tesfaye Worku',
+      email: 'tesfaye.worku@wcu.edu.et',
+      profileImage: '',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_se',
+      specialization: 'Software Architecture',
+      isActive: true,
+    });
     await db.collection('courses').doc('crs_se301').set({
       id: 'crs_se301',
       courseCode: 'SEng3011',
@@ -319,6 +329,8 @@ test('12. Phase 3A: Evaluation submission enforces department eligibility, compo
       departmentId: 'dep_se',
       semesterId: 'sem_2026_1',
       academicYear: '2026/27',
+      yearOfStudy: 3,
+      semester: 'Semester 1',
       isActive: true,
     });
   });
@@ -489,6 +501,8 @@ test('14. Department Admin can read/manage ONLY their assigned department and is
       departmentId: 'dep_se',
       semesterId: 'sem_2026_1',
       academicYear: '2026/27',
+      yearOfStudy: 4,
+      semester: 'Semester 1',
       isActive: true,
     })
   );
@@ -515,6 +529,8 @@ test('14. Department Admin can read/manage ONLY their assigned department and is
       departmentId: 'dep_cs',
       semesterId: 'sem_2026_1',
       academicYear: '2026/27',
+      yearOfStudy: 4,
+      semester: 'Semester 1',
       isActive: true,
     })
   );
@@ -713,14 +729,43 @@ test('17. Phase 5: Export audit logs enforce role, department scope, and valid e
   await assertFails(aliceDb.collection('audit_logs').doc('exp_log_dept_1').get());
 });
 
-test('18. Student registration rejects non-@wcu.edu.et emails', async () => {
-  const aliceDb = testEnv.authenticatedContext(STUDENT_ALICE_UID).firestore();
-  await assertFails(
-    aliceDb
+test('18. Student registration allows @wcu.edu.et and @gmail.com and rejects other domains or invalid formats', async () => {
+  const gmailDb = testEnv.authenticatedContext(STUDENT_ALICE_UID).firestore();
+  await assertSucceeds(
+    gmailDb
       .collection('users')
       .doc(STUDENT_ALICE_UID)
       .set(validStudentPayload(STUDENT_ALICE_UID, { email: 'student@gmail.com' }))
   );
+
+  const wcuDb = testEnv.authenticatedContext(STUDENT_BOB_UID).firestore();
+  await assertSucceeds(
+    wcuDb
+      .collection('users')
+      .doc(STUDENT_BOB_UID)
+      .set(validStudentPayload(STUDENT_BOB_UID, { email: 'student@wcu.edu.et' }))
+  );
+
+  for (const invalidEmail of [
+    'student@yahoo.com',
+    'student@hotmail.com',
+    'not-an-email',
+    '@gmail.com',
+    '.student@gmail.com',
+    'student.@gmail.com',
+    'student..name@gmail.com',
+    'student@gmail.com.evil.com',
+    'student@mail.gmail.com',
+  ]) {
+    const uid = `bad_${invalidEmail.replace(/[^a-z0-9]/gi, '_')}`.slice(0, 40);
+    const badDb = testEnv.authenticatedContext(uid).firestore();
+    await assertFails(
+      badDb
+        .collection('users')
+        .doc(uid)
+        .set(validStudentPayload(uid, { email: invalidEmail }))
+    );
+  }
 });
 
 test('19. Student cannot self-approve on create or update', async () => {

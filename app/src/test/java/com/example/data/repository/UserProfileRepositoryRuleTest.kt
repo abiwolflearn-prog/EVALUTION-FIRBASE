@@ -308,17 +308,35 @@ class UserProfileRepositoryRuleTest : FirestoreEmulatorTestBase() {
   }
 
   @Test
-  fun `14 student wcu email enforcement self-approval block admin reject student resubmit and admin approve`() =
+  fun `14 student allowed email enforcement self-approval block admin reject student resubmit and admin approve`() =
     runBlocking {
-      // 1. Non-@wcu.edu.et email must be rejected
-      val gmailEmail = "student_${UUID.randomUUID().toString().take(8)}@gmail.com"
-      signInTestUser(gmailEmail)
+      // 1. Validate allowed (@wcu.edu.et, @gmail.com) vs rejected domains & invalid formats
+      assertTrue(UserProfile.isAllowedStudentEmail("student@gmail.com"))
+      assertTrue(UserProfile.isAllowedStudentEmail("student@wcu.edu.et"))
+      assertTrue(UserProfile.isAllowedStudentEmail("Student.Name+1@GMAIL.COM"))
+      assertTrue(UserProfile.isAllowedStudentEmail("a@gmail.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("student@yahoo.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("student@hotmail.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("not-an-email"))
+      assertFalse(UserProfile.isAllowedStudentEmail("@gmail.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail(".student@gmail.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("student.@gmail.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("student..name@gmail.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("student name@gmail.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("student@gmail.com.evil.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("student@mail.gmail.com"))
+      assertFalse(UserProfile.isAllowedStudentEmail("student@wcu.edu.et.evil.com"))
+
       val userRepo = UserProfileRepository(firestore, auth)
-      val nonWcuResult =
+
+      // 1b. Non-allowed domains (@yahoo.com, @hotmail.com) and invalid formats must be rejected by repo and rules
+      val yahooEmail = "student_${UUID.randomUUID().toString().take(8)}@yahoo.com"
+      signInTestUser(yahooEmail)
+      val yahooResult =
         withTimeout(DEFAULT_TIMEOUT_MS) {
           userRepo.createStudentProfile(
-            fullName = "External User",
-            email = gmailEmail,
+            fullName = "External Yahoo User",
+            email = yahooEmail,
             studentId = "WCU/8001/16",
             facultyId = "fac_eng_tech",
             departmentId = "dep_se",
@@ -327,7 +345,59 @@ class UserProfileRepositoryRuleTest : FirestoreEmulatorTestBase() {
             semester = "Semester I",
           )
         }
-      assertTrue("Non-@wcu.edu.et student email must be rejected", nonWcuResult.isFailure)
+      assertTrue("@yahoo.com student email must be rejected", yahooResult.isFailure)
+
+      val hotmailEmail = "student_${UUID.randomUUID().toString().take(8)}@hotmail.com"
+      signInTestUser(hotmailEmail)
+      val hotmailResult =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          userRepo.createStudentProfile(
+            fullName = "External Hotmail User",
+            email = hotmailEmail,
+            studentId = "WCU/8002/16",
+            facultyId = "fac_eng_tech",
+            departmentId = "dep_se",
+            yearOfStudy = 2,
+            academicYear = "2026/27",
+            semester = "Semester I",
+          )
+        }
+      assertTrue("@hotmail.com student email must be rejected", hotmailResult.isFailure)
+
+      // 1c. Valid @gmail.com student registers -> succeeds with status PENDING, supports login, verification & reset
+      val gmailStudentEmail = "student_${UUID.randomUUID().toString().take(8)}@gmail.com"
+      val gmailUid = signInVerifiedTestUser(gmailStudentEmail)
+      val gmailProfile =
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          userRepo
+            .createStudentProfile(
+              fullName = "Gmail Student",
+              email = gmailStudentEmail,
+              studentId = "WCU/8101/16",
+              facultyId = "fac_eng_tech",
+              departmentId = "dep_se",
+              yearOfStudy = 2,
+              academicYear = "2026/27",
+              semester = "Semester I",
+            )
+            .getOrThrow()
+        }
+      assertEquals(gmailUid, gmailProfile.uid)
+      assertEquals(gmailStudentEmail, gmailProfile.email)
+      assertEquals(UserProfile.STATUS_PENDING, gmailProfile.registrationStatus)
+      withContext(Dispatchers.IO) {
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          auth.currentUser!!.sendEmailVerification().await()
+          auth.sendPasswordResetEmail(gmailStudentEmail).await()
+        }
+      }
+      auth.signOut()
+      withContext(Dispatchers.IO) {
+        withTimeout(DEFAULT_TIMEOUT_MS) {
+          auth.signInWithEmailAndPassword(gmailStudentEmail, DEFAULT_PASSWORD).await()
+        }
+      }
+      assertEquals(gmailUid, auth.currentUser?.uid)
 
       // 2. Valid @wcu.edu.et student registers -> status defaults to PENDING
       val studentEmail = "lifecycle_${UUID.randomUUID().toString().take(8)}@wcu.edu.et"

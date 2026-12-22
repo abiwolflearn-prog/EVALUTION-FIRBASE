@@ -1560,7 +1560,7 @@ private fun StudentPendingApprovalHomeContent(
             }
           }
           Text(
-            text = "Your @wcu.edu.et email is verified. Your academic registration is currently awaiting administrator approval.",
+            text = "Your email is verified. Your academic registration is currently awaiting administrator approval.",
             style = MaterialTheme.typography.bodySmall,
             color = WcuBlue100,
           )

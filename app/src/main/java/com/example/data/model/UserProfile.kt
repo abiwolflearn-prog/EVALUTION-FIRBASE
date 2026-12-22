@@ -68,14 +68,19 @@ data class UserProfile(
     const val STATUS_REJECTED = "REJECTED"
 
     const val WCU_EMAIL_DOMAIN = "@wcu.edu.et"
+    const val GMAIL_EMAIL_DOMAIN = "@gmail.com"
+    val ALLOWED_STUDENT_EMAIL_DOMAINS = setOf(WCU_EMAIL_DOMAIN, GMAIL_EMAIL_DOMAIN)
+    private val STUDENT_EMAIL_REGEX =
+      Regex("^[a-z0-9](?:[a-z0-9._+-]*[a-z0-9])?@(wcu\\.edu\\.et|gmail\\.com)$")
 
     val VALID_REGISTRATION_STATUSES = setOf(STATUS_PENDING, STATUS_APPROVED, STATUS_REJECTED)
 
-    fun isWcuUniversityEmail(email: String): Boolean {
+    fun isAllowedStudentEmail(email: String): Boolean {
       val trimmed = email.trim().lowercase()
-      if (!trimmed.endsWith(WCU_EMAIL_DOMAIN)) return false
-      val localPart = trimmed.removeSuffix(WCU_EMAIL_DOMAIN)
-      return localPart.isNotEmpty() && !localPart.contains("@") && !localPart.any { it.isWhitespace() }
+      if (trimmed.length < 11 || trimmed.length > 160 || trimmed.contains("..")) return false
+      return STUDENT_EMAIL_REGEX.matches(trimmed)
     }
+
+    fun isWcuUniversityEmail(email: String): Boolean = isAllowedStudentEmail(email)
   }
 }

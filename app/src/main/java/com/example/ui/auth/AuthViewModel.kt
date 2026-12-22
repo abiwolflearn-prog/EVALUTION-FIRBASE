@@ -382,12 +382,12 @@ class AuthViewModel(
             return@onSuccess
           }
 
-          // 4. Regular Student flow (strictly requires @wcu.edu.et + verified email before dashboard access)
+          // 4. Regular Student flow (requires @wcu.edu.et or @gmail.com + verified email before dashboard access)
           val studentEmail = (firebaseUser.email ?: existingProfile?.email).orEmpty().trim().lowercase()
-          if (!UserProfile.isWcuUniversityEmail(studentEmail)) {
+          if (!UserProfile.isAllowedStudentEmail(studentEmail)) {
             _isBusy.value = false
             _feedbackBanner.value =
-              true to "Student accounts must use an official Wachemo University email ending in @wcu.edu.et."
+              true to "Student accounts must use a valid @wcu.edu.et or @gmail.com email address."
             auth.signOut()
             _sessionState.value = AuthSessionState.Unauthenticated
             return@onSuccess
@@ -439,7 +439,7 @@ class AuthViewModel(
   /**
    * Registers a new Wachemo University student using Email & Password ONLY.
    * Enforces:
-   * - Exclusive `@wcu.edu.et` institutional email
+   * - Valid `@wcu.edu.et` or `@gmail.com` student email
    * - Saves Student ID, Faculty, Department, Academic Year, and Semester to `/users/{uid}`
    * - Defaults `registrationStatus` to `PENDING`
    * - Sends Firebase Email Verification and gates dashboard access until verified
@@ -467,9 +467,9 @@ class AuthViewModel(
         _feedbackBanner.value = true to "Please enter your full name (at least 2 characters)."
         return
       }
-      !UserProfile.isWcuUniversityEmail(trimmedEmail) -> {
+      !UserProfile.isAllowedStudentEmail(trimmedEmail) -> {
         _feedbackBanner.value =
-          true to "Only Wachemo University email addresses ending in @wcu.edu.et are accepted."
+          true to "Only valid @wcu.edu.et or @gmail.com email addresses are accepted."
         return
       }
       password.length < 6 -> {
@@ -551,7 +551,7 @@ class AuthViewModel(
   }
 
   /**
-   * Authenticates a student using Email & Password ONLY (`@wcu.edu.et`).
+   * Authenticates a student using Email & Password ONLY (`@wcu.edu.et` or `@gmail.com`).
    * Blocks Student Dashboard access until Firebase Email Verification is complete.
    */
   fun loginStudentWithEmailAndPassword(
@@ -559,9 +559,9 @@ class AuthViewModel(
     password: String,
   ) {
     val trimmedEmail = email.trim().lowercase()
-    if (!UserProfile.isWcuUniversityEmail(trimmedEmail)) {
+    if (!UserProfile.isAllowedStudentEmail(trimmedEmail)) {
       _feedbackBanner.value =
-        true to "Student sign-in accepts only Wachemo University emails ending in @wcu.edu.et."
+        true to "Student sign-in accepts only valid @wcu.edu.et or @gmail.com email addresses."
       return
     }
     if (password.isEmpty()) {
@@ -821,9 +821,9 @@ class AuthViewModel(
       "ERROR_OPERATION_NOT_ALLOWED" ->
         "Email/Password sign-in is disabled in Firebase Console. Enable Authentication → Sign-in method → Email/Password for project gen-lang-client-0559010770."
       "ERROR_EMAIL_ALREADY_IN_USE" ->
-        "This @wcu.edu.et email is already registered. Please sign in or reset your password."
+        "This email address is already registered. Please sign in or reset your password."
       "ERROR_INVALID_CREDENTIAL", "ERROR_WRONG_PASSWORD", "ERROR_USER_NOT_FOUND" ->
-        "Incorrect WCU email or password. Please check your credentials and try again."
+        "Incorrect email or password. Please check your credentials and try again."
       "ERROR_WEAK_PASSWORD" ->
         "Password is too weak. Please choose a stronger password (at least 6 characters)."
       else -> error.localizedMessage ?: fallback
@@ -922,8 +922,8 @@ class AuthViewModel(
         _feedbackBanner.value = true to msg
         return Result.failure(IllegalArgumentException(msg))
       }
-    } else if (!UserProfile.isWcuUniversityEmail(trimmed)) {
-      val msg = "Please enter a registered Wachemo University student email ending in @wcu.edu.et."
+    } else if (!UserProfile.isAllowedStudentEmail(trimmed)) {
+      val msg = "Please enter a registered student email ending in @wcu.edu.et or @gmail.com."
       _feedbackBanner.value = true to msg
       return Result.failure(IllegalArgumentException(msg))
     }
