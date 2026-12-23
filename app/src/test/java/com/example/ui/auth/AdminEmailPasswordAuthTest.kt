@@ -37,7 +37,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
       auth.signOut()
 
       val userRepo = UserProfileRepository(firestore, auth)
-      val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+      val viewModel = AuthViewModel(repository = userRepo, auth = auth)
 
       val result =
         withTimeout(DEFAULT_TIMEOUT_MS) {
@@ -52,8 +52,8 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
 
       val session = viewModel.sessionState.value
       assertTrue(session is AuthSessionState.AuthenticatedAdmin)
-      assertTrue(RoleAccessGuard.canAccessSuperAdminDestination(session, demoModeAllowed = false))
-      assertFalse(RoleAccessGuard.canAccessDepartmentAdminDestination(session, demoModeAllowed = false))
+      assertTrue(RoleAccessGuard.canAccessSuperAdminDestination(session))
+      assertFalse(RoleAccessGuard.canAccessDepartmentAdminDestination(session))
       assertEquals(superUid, auth.currentUser?.uid)
     }
 
@@ -87,7 +87,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
       auth.signOut()
 
       val userRepo = UserProfileRepository(firestore, auth)
-      val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+      val viewModel = AuthViewModel(repository = userRepo, auth = auth)
 
       val result =
         withTimeout(DEFAULT_TIMEOUT_MS) {
@@ -104,8 +104,8 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
 
       val session = viewModel.sessionState.value
       assertTrue(session is AuthSessionState.AuthenticatedAdmin)
-      assertTrue(RoleAccessGuard.canAccessDepartmentAdminDestination(session, demoModeAllowed = false))
-      assertFalse(RoleAccessGuard.canAccessSuperAdminDestination(session, demoModeAllowed = false))
+      assertTrue(RoleAccessGuard.canAccessDepartmentAdminDestination(session))
+      assertFalse(RoleAccessGuard.canAccessSuperAdminDestination(session))
     }
 
   @Test
@@ -116,7 +116,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
     auth.signOut()
 
     val userRepo = UserProfileRepository(firestore, auth)
-    val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+    val viewModel = AuthViewModel(repository = userRepo, auth = auth)
 
     val result =
       withTimeout(DEFAULT_TIMEOUT_MS) {
@@ -137,7 +137,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
     val nonexistentEmail = "ghost_admin_$suffix@wcu.edu.et"
 
     val userRepo = UserProfileRepository(firestore, auth)
-    val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+    val viewModel = AuthViewModel(repository = userRepo, auth = auth)
 
     val result =
       withTimeout(DEFAULT_TIMEOUT_MS) {
@@ -177,7 +177,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
     auth.signOut()
 
     val userRepo = UserProfileRepository(firestore, auth)
-    val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+    val viewModel = AuthViewModel(repository = userRepo, auth = auth)
 
     val result =
       withTimeout(DEFAULT_TIMEOUT_MS) {
@@ -215,7 +215,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
     }
     auth.signOut()
 
-    val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+    val viewModel = AuthViewModel(repository = userRepo, auth = auth)
     val result =
       withTimeout(DEFAULT_TIMEOUT_MS) {
         viewModel.authenticateAndAuthorizeAdmin(studentEmail, DEFAULT_PASSWORD)
@@ -240,7 +240,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
       auth.signOut()
 
       val userRepo = UserProfileRepository(firestore, auth)
-      val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+      val viewModel = AuthViewModel(repository = userRepo, auth = auth)
 
       val result =
         withTimeout(DEFAULT_TIMEOUT_MS) {
@@ -265,7 +265,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
       auth.signOut()
 
       val userRepo = UserProfileRepository(firestore, auth)
-      val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+      val viewModel = AuthViewModel(repository = userRepo, auth = auth)
 
       // Administrator reset with valid email succeeds
       val adminResetOk =
@@ -317,7 +317,7 @@ class AdminEmailPasswordAuthTest : FirestoreEmulatorTestBase() {
       auth.signOut()
 
       val userRepo = UserProfileRepository(firestore, auth)
-      val viewModel = AuthViewModel(repository = userRepo, auth = auth, demoModeEnabled = false)
+      val viewModel = AuthViewModel(repository = userRepo, auth = auth)
       val mismatchResult =
         withTimeout(DEFAULT_TIMEOUT_MS) {
           viewModel.authenticateAndAuthorizeAdmin(mismatchEmail, DEFAULT_PASSWORD)

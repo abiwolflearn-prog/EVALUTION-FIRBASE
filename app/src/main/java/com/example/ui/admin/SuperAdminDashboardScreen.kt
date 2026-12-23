@@ -102,7 +102,6 @@ import com.example.data.model.SuperAdminDashboardSummary
 import com.example.data.model.Teacher
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuAcademicCatalogFallback
-import com.example.data.model.WcuDemoDataProvider
 import com.example.ui.theme.WcuGold500
 import com.example.ui.theme.WcuNavy900
 import com.example.ui.theme.WcuWhite

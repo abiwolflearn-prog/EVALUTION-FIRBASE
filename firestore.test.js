@@ -4,6 +4,7 @@ const {
   assertSucceeds,
 } = require('@firebase/rules-unit-testing');
 const { test, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
 let testEnv;
@@ -91,6 +92,29 @@ after(async () => {
 beforeEach(async () => {
   if (testEnv) {
     await testEnv.clearFirestore();
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await db.collection('faculties').doc('fac_eng_tech').set({
+        id: 'fac_eng_tech',
+        name: 'College of Engineering and Technology',
+        description: 'Engineering and Technology',
+        isActive: true,
+      });
+      await db.collection('departments').doc('dep_se').set({
+        id: 'dep_se',
+        name: 'Software Engineering',
+        facultyId: 'fac_eng_tech',
+        description: 'Software Engineering',
+        isActive: true,
+      });
+      await db.collection('departments').doc('dep_cs').set({
+        id: 'dep_cs',
+        name: 'Computer Science',
+        facultyId: 'fac_eng_tech',
+        description: 'Computer Science',
+        isActive: true,
+      });
+    });
   }
 });
 
@@ -1817,4 +1841,449 @@ test('32. Role-scoped teacher and course deletion blocks cross-dept/unauthorized
   await assertSucceeds(superDb.collection('teachers').doc(TCH_SUP_DEL).delete());
 });
 
+test('33. End-to-end teacher assignment visibility allows whereIn semester variants and blocks cross-semester/dept/unapproved access', async () => {
+  const DEPT_ADMIN_UID = 'vis_dept_cs_admin';
+  const STU_S1_UID = 'vis_stu_cs_y3_s1';
+  const STU_S2_UID = 'vis_stu_cs_y3_s2';
+  const STU_UNAPP_UID = 'vis_stu_cs_unapp';
+  const TCH_ID = 'tch_vis_cs_001';
+  const CRS_CANON_S1 = 'crs_vis_cs_s1_canon';
+  const CRS_LEGACY_S1 = 'crs_vis_cs_s1_legacy';
+  const CRS_S2 = 'crs_vis_cs_s2';
+  const CRS_Y4 = 'crs_vis_cs_y4';
+  const CRS_OTHER_DEPT = 'crs_vis_se_s1';
+  const SEM_1 = 'sem_vis_2026_1';
+  const SEM_2 = 'sem_vis_2026_2';
 
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('admins').doc(DEPT_ADMIN_UID).set({
+      uid: DEPT_ADMIN_UID,
+      fullName: 'CS Dept Admin',
+      email: 'cs.vis.admin@wcu.edu.et',
+      role: 'department_admin',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_cs',
+      isActive: true,
+      createdBy: ADMIN_UID,
+      createdAt: new Date(Date.now() - 2000),
+      updatedAt: new Date(Date.now() - 2000),
+    });
+    await db.collection('semesters').doc(SEM_1).set({
+      id: SEM_1,
+      name: 'Semester 1',
+      academicYear: '2026/27',
+      isActive: true,
+      isEvaluationOpen: true,
+    });
+    await db.collection('semesters').doc(SEM_2).set({
+      id: SEM_2,
+      name: 'Semester 2',
+      academicYear: '2026/27',
+      isActive: true,
+      isEvaluationOpen: true,
+    });
+    await db.collection('users').doc(STU_S1_UID).set(
+      validStudentPayload(STU_S1_UID, {
+        facultyId: 'fac_eng_tech',
+        departmentId: 'dep_cs',
+        yearOfStudy: 3,
+        semester: 'Semester 1',
+        registrationStatus: 'APPROVED',
+        isActive: true,
+      })
+    );
+    await db.collection('users').doc(STU_S2_UID).set(
+      validStudentPayload(STU_S2_UID, {
+        facultyId: 'fac_eng_tech',
+        departmentId: 'dep_cs',
+        yearOfStudy: 3,
+        semester: 'Semester 2',
+        registrationStatus: 'APPROVED',
+        isActive: true,
+      })
+    );
+    await db.collection('users').doc(STU_UNAPP_UID).set(
+      validStudentPayload(STU_UNAPP_UID, {
+        facultyId: 'fac_eng_tech',
+        departmentId: 'dep_cs',
+        yearOfStudy: 3,
+        semester: 'Semester 1',
+        registrationStatus: 'PENDING',
+        isActive: true,
+      })
+    );
+    // Legacy course created with "Semester I" label
+    await db.collection('courses').doc(CRS_LEGACY_S1).set({
+      id: CRS_LEGACY_S1,
+      courseCode: 'COSC302',
+      courseName: 'Operating Systems (Legacy Label)',
+      teacherId: TCH_ID,
+      departmentId: 'dep_cs',
+      semesterId: SEM_1,
+      academicYear: '2026/27',
+      yearOfStudy: 3,
+      semester: 'Semester I',
+      isActive: true,
+    });
+    await db.collection('courses').doc(CRS_Y4).set({
+      id: CRS_Y4,
+      courseCode: 'COSC401',
+      courseName: 'Compiler Design',
+      teacherId: TCH_ID,
+      departmentId: 'dep_cs',
+      semesterId: SEM_1,
+      academicYear: '2026/27',
+      yearOfStudy: 4,
+      semester: 'Semester 1',
+      isActive: true,
+    });
+    await db.collection('courses').doc(CRS_OTHER_DEPT).set({
+      id: CRS_OTHER_DEPT,
+      courseCode: 'SENG301',
+      courseName: 'Software Architecture',
+      teacherId: 'tch_other_se',
+      departmentId: 'dep_se',
+      semesterId: SEM_1,
+      academicYear: '2026/27',
+      yearOfStudy: 3,
+      semester: 'Semester 1',
+      isActive: true,
+    });
+  });
+
+  const deptAdminDb = testEnv.authenticatedContext(DEPT_ADMIN_UID, {
+    email: 'cs.vis.admin@wcu.edu.et',
+    email_verified: true,
+  }).firestore();
+
+  // Dept Admin creates teacher and assigns canonical Semester 1 + Semester 2 courses
+  await assertSucceeds(
+    deptAdminDb.collection('teachers').doc(TCH_ID).set({
+      id: TCH_ID,
+      fullName: 'Dr. Abebe Kebede',
+      email: 'abebe.kebede@wcu.edu.et',
+      profileImage: '',
+      facultyId: 'fac_eng_tech',
+      departmentId: 'dep_cs',
+      specialization: 'Distributed Systems',
+      isActive: true,
+    })
+  );
+  await assertSucceeds(
+    deptAdminDb.collection('courses').doc(CRS_CANON_S1).set({
+      id: CRS_CANON_S1,
+      courseCode: 'COSC301',
+      courseName: 'Data Structures & Algorithms',
+      teacherId: TCH_ID,
+      departmentId: 'dep_cs',
+      semesterId: SEM_1,
+      academicYear: '2026/27',
+      yearOfStudy: 3,
+      semester: 'Semester 1',
+      isActive: true,
+    })
+  );
+  await assertSucceeds(
+    deptAdminDb.collection('courses').doc(CRS_S2).set({
+      id: CRS_S2,
+      courseCode: 'COSC304',
+      courseName: 'Computer Networks',
+      teacherId: TCH_ID,
+      departmentId: 'dep_cs',
+      semesterId: SEM_2,
+      academicYear: '2026/27',
+      yearOfStudy: 3,
+      semester: 'Semester 2',
+      isActive: true,
+    })
+  );
+
+  const s1Variants = ['Semester 1', 'Semester I', 'semester 1', 'semester i', '1'];
+  const s2Variants = ['Semester 2', 'Semester II', 'semester 2', 'semester ii', '2'];
+
+  const stuS1Db = testEnv.authenticatedContext(STU_S1_UID, {
+    email: 'vis_stu_cs_y3_s1@wcu.edu.et',
+    email_verified: true,
+  }).firestore();
+  const stuS2Db = testEnv.authenticatedContext(STU_S2_UID, {
+    email: 'vis_stu_cs_y3_s2@wcu.edu.et',
+    email_verified: true,
+  }).firestore();
+  const stuUnappDb = testEnv.authenticatedContext(STU_UNAPP_UID, {
+    email: 'vis_stu_cs_unapp@wcu.edu.et',
+    email_verified: true,
+  }).firestore();
+
+  // Approved Semester 1 student sees assigned teacher and BOTH canonical & legacy Semester 1 courses
+  const s1Teachers = await assertSucceeds(
+    stuS1Db.collection('teachers')
+      .where('departmentId', '==', 'dep_cs')
+      .where('isActive', '==', true)
+      .get()
+  );
+  assert.deepStrictEqual(s1Teachers.docs.map((d) => d.id), [TCH_ID]);
+
+  const s1Courses = await assertSucceeds(
+    stuS1Db.collection('courses')
+      .where('departmentId', '==', 'dep_cs')
+      .where('isActive', '==', true)
+      .where('yearOfStudy', '==', 3)
+      .where('semester', 'in', s1Variants)
+      .get()
+  );
+  assert.deepStrictEqual(
+    s1Courses.docs.map((d) => d.id).sort(),
+    [CRS_CANON_S1, CRS_LEGACY_S1].sort()
+  );
+
+  // Approved Semester 2 student sees ONLY Semester 2 course
+  const s2Courses = await assertSucceeds(
+    stuS2Db.collection('courses')
+      .where('departmentId', '==', 'dep_cs')
+      .where('isActive', '==', true)
+      .where('yearOfStudy', '==', 3)
+      .where('semester', 'in', s2Variants)
+      .get()
+  );
+  assert.deepStrictEqual(s2Courses.docs.map((d) => d.id), [CRS_S2]);
+
+  // Cross-semester, wrong-year, wrong-department, and unapproved queries MUST be denied
+  await assertFails(
+    stuS1Db.collection('courses')
+      .where('departmentId', '==', 'dep_cs')
+      .where('isActive', '==', true)
+      .where('yearOfStudy', '==', 3)
+      .where('semester', 'in', ['Semester 1', 'Semester 2'])
+      .get()
+  );
+  await assertFails(
+    stuS1Db.collection('courses')
+      .where('departmentId', '==', 'dep_cs')
+      .where('isActive', '==', true)
+      .where('yearOfStudy', '==', 4)
+      .where('semester', 'in', s1Variants)
+      .get()
+  );
+  await assertFails(
+    stuS1Db.collection('courses')
+      .where('departmentId', '==', 'dep_se')
+      .where('isActive', '==', true)
+      .where('yearOfStudy', '==', 3)
+      .where('semester', 'in', s1Variants)
+      .get()
+  );
+  await assertFails(
+    stuUnappDb.collection('courses')
+      .where('departmentId', '==', 'dep_cs')
+      .where('isActive', '==', true)
+      .where('yearOfStudy', '==', 3)
+      .where('semester', 'in', s1Variants)
+      .get()
+  );
+});
+
+test('34. Dynamic faculties/departments: unauthenticated active-only reads and student registration validation across all faculties', async () => {
+  const FAC_HEALTH = 'fac_health_sci';
+  const FAC_CUSTOM = 'fac_arch_custom';
+  const FAC_INACTIVE = 'fac_archived_01';
+  const DEP_NURSING = 'dep_comp_nursing';
+  const DEP_PUBLIC_HEALTH = 'dep_public_health';
+  const DEP_CUSTOM = 'dep_urban_custom';
+  const DEP_INACTIVE = 'dep_inactive_01';
+  const DEP_UNDER_INACTIVE_FAC = 'dep_under_inact_fac';
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection('faculties').doc(FAC_HEALTH).set({
+      id: FAC_HEALTH,
+      name: 'College of Health Sciences',
+      description: 'Health Sciences',
+      isActive: true,
+    });
+    await db.collection('faculties').doc(FAC_CUSTOM).set({
+      id: FAC_CUSTOM,
+      name: 'School of Architecture and Design',
+      description: 'Super Admin custom faculty',
+      isActive: true,
+    });
+    await db.collection('faculties').doc(FAC_INACTIVE).set({
+      id: FAC_INACTIVE,
+      name: 'Archived Faculty',
+      description: 'Inactive faculty',
+      isActive: false,
+    });
+    await db.collection('departments').doc(DEP_NURSING).set({
+      id: DEP_NURSING,
+      name: 'Comprehensive Nursing',
+      facultyId: FAC_HEALTH,
+      description: 'Nursing',
+      isActive: true,
+    });
+    await db.collection('departments').doc(DEP_PUBLIC_HEALTH).set({
+      id: DEP_PUBLIC_HEALTH,
+      name: 'Public Health',
+      facultyId: FAC_HEALTH,
+      description: 'Public Health',
+      isActive: true,
+    });
+    await db.collection('departments').doc(DEP_CUSTOM).set({
+      id: DEP_CUSTOM,
+      name: 'Urban Planning',
+      facultyId: FAC_CUSTOM,
+      description: 'Custom dept',
+      isActive: true,
+    });
+    await db.collection('departments').doc(DEP_INACTIVE).set({
+      id: DEP_INACTIVE,
+      name: 'Inactive Department',
+      facultyId: FAC_HEALTH,
+      description: 'Should not be selectable',
+      isActive: false,
+    });
+    await db.collection('departments').doc(DEP_UNDER_INACTIVE_FAC).set({
+      id: DEP_UNDER_INACTIVE_FAC,
+      name: 'Orphaned Active Dept',
+      facultyId: FAC_INACTIVE,
+      description: 'Parent faculty is inactive',
+      isActive: true,
+    });
+  });
+
+  // Unauthenticated client CAN list ONLY active faculties & active departments for selected faculty
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const activeFacs = await assertSucceeds(
+    unauthDb.collection('faculties').where('isActive', '==', true).get()
+  );
+  assert.deepStrictEqual(
+    activeFacs.docs.map((d) => d.id).sort(),
+    ['fac_eng_tech', FAC_HEALTH, FAC_CUSTOM].sort()
+  );
+
+  const healthDepts = await assertSucceeds(
+    unauthDb.collection('departments')
+      .where('facultyId', '==', FAC_HEALTH)
+      .where('isActive', '==', true)
+      .get()
+  );
+  assert.deepStrictEqual(
+    healthDepts.docs.map((d) => d.id).sort(),
+    [DEP_NURSING, DEP_PUBLIC_HEALTH].sort()
+  );
+
+  // Unauthenticated client CANNOT get inactive records, run unfiltered list, or write/delete catalog records
+  await assertFails(unauthDb.collection('faculties').doc(FAC_INACTIVE).get());
+  await assertFails(unauthDb.collection('departments').doc(DEP_INACTIVE).get());
+  await assertFails(unauthDb.collection('faculties').get());
+  await assertFails(unauthDb.collection('departments').get());
+  await assertFails(
+    unauthDb.collection('faculties').doc('fac_unauth_new').set({
+      id: 'fac_unauth_new',
+      name: 'Unauthorized Faculty',
+      description: 'Must fail',
+      isActive: true,
+    })
+  );
+  await assertFails(
+    unauthDb.collection('departments').doc('dep_unauth_new').set({
+      id: 'dep_unauth_new',
+      name: 'Unauthorized Dept',
+      facultyId: FAC_HEALTH,
+      description: 'Must fail',
+      isActive: true,
+    })
+  );
+  await assertFails(unauthDb.collection('faculties').doc(FAC_HEALTH).delete());
+  await assertFails(unauthDb.collection('departments').doc(DEP_NURSING).delete());
+
+  // Students can register across ALL 4 active faculty/department pairs
+  const validRegistrations = [
+    { uid: 'stu_dyn_cs', email: 'dyn.cs@wcu.edu.et', facultyId: 'fac_eng_tech', departmentId: 'dep_cs' },
+    { uid: 'stu_dyn_nursing', email: 'dyn.nursing@wcu.edu.et', facultyId: FAC_HEALTH, departmentId: DEP_NURSING },
+    { uid: 'stu_dyn_ph', email: 'dyn.ph@wcu.edu.et', facultyId: FAC_HEALTH, departmentId: DEP_PUBLIC_HEALTH },
+    { uid: 'stu_dyn_custom', email: 'dyn.custom@wcu.edu.et', facultyId: FAC_CUSTOM, departmentId: DEP_CUSTOM },
+  ];
+  for (const reg of validRegistrations) {
+    const db = testEnv.authenticatedContext(reg.uid, { email: reg.email, email_verified: true }).firestore();
+    await assertSucceeds(
+      db.collection('users').doc(reg.uid).set(
+        validStudentPayload(reg.uid, {
+          email: reg.email,
+          facultyId: reg.facultyId,
+          departmentId: reg.departmentId,
+        })
+      )
+    );
+  }
+
+  // Invalid registrations MUST be rejected
+  const invalidRegistrations = [
+    { uid: 'stu_bad_mismatch', facultyId: FAC_HEALTH, departmentId: 'dep_cs', label: 'mismatched faculty/department' },
+    { uid: 'stu_bad_inact_dept', facultyId: FAC_HEALTH, departmentId: DEP_INACTIVE, label: 'inactive department' },
+    { uid: 'stu_bad_inact_fac', facultyId: FAC_INACTIVE, departmentId: DEP_UNDER_INACTIVE_FAC, label: 'inactive faculty' },
+    { uid: 'stu_bad_missing_fac', facultyId: 'fac_nonexistent', departmentId: DEP_NURSING, label: 'nonexistent faculty' },
+    { uid: 'stu_bad_missing_dept', facultyId: FAC_HEALTH, departmentId: 'dep_nonexistent', label: 'nonexistent department' },
+  ];
+  for (const bad of invalidRegistrations) {
+    const db = testEnv.authenticatedContext(bad.uid, { email: `${bad.uid}@wcu.edu.et`, email_verified: true }).firestore();
+    await assertFails(
+      db.collection('users').doc(bad.uid).set(
+        validStudentPayload(bad.uid, {
+          email: `${bad.uid}@wcu.edu.et`,
+          facultyId: bad.facultyId,
+          departmentId: bad.departmentId,
+        })
+      ),
+      `Expected create to fail for ${bad.label}`
+    );
+  }
+
+  // Rejected student update changing facultyId/departmentId MUST also satisfy hasActiveMatchingFacultyAndDepartment
+  const REJ_UID = 'stu_dyn_rejected';
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection('users').doc(REJ_UID).set(
+      validStudentPayload(REJ_UID, {
+        email: 'dyn.rejected@wcu.edu.et',
+        facultyId: 'fac_eng_tech',
+        departmentId: 'dep_cs',
+        registrationStatus: 'REJECTED',
+        rejectionReason: 'Wrong faculty selected',
+      })
+    );
+  });
+  const rejDb = testEnv.authenticatedContext(REJ_UID, {
+    email: 'dyn.rejected@wcu.edu.et',
+    email_verified: true,
+  }).firestore();
+
+  // Mismatched update rejected
+  await assertFails(
+    rejDb.collection('users').doc(REJ_UID).update({
+      facultyId: FAC_HEALTH,
+      departmentId: 'dep_cs',
+      registrationStatus: 'PENDING',
+      rejectionReason: '',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  // Inactive department update rejected
+  await assertFails(
+    rejDb.collection('users').doc(REJ_UID).update({
+      facultyId: FAC_HEALTH,
+      departmentId: DEP_INACTIVE,
+      registrationStatus: 'PENDING',
+      rejectionReason: '',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  // Valid matching active faculty + department update succeeds
+  await assertSucceeds(
+    rejDb.collection('users').doc(REJ_UID).update({
+      facultyId: FAC_HEALTH,
+      departmentId: DEP_NURSING,
+      registrationStatus: 'PENDING',
+      rejectionReason: '',
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+});

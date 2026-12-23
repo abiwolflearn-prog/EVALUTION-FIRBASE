@@ -3,7 +3,11 @@ package com.example.data.repository
 import android.content.Context
 import com.example.R
 import com.example.data.model.AdminAccountRecord
+import com.example.data.model.Department
+import com.example.data.model.Faculty
 import com.example.data.model.UserProfile
+import com.example.data.model.toDepartmentWithDocId
+import com.example.data.model.toFacultyWithDocId
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
@@ -36,6 +40,114 @@ class UserProfileRepository(
   private fun requireUserId(): String {
     return auth.currentUser?.uid
       ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
+  }
+
+  /**
+   * Loads active faculties from `/faculties` (`isActive == true`) using exact Firestore document IDs.
+   * Callable both before and after authentication to populate student registration dropdowns.
+   */
+  suspend fun loadActiveFaculties(): Result<List<Faculty>> = runCatching {
+    try {
+      val snapshot =
+        db.collection(COLLECTION_FACULTIES)
+          .whereEqualTo("isActive", true)
+          .get()
+          .await()
+      snapshot.documents
+        .mapNotNull { it.toFacultyWithDocId() }
+        .filter { it.isActive && it.id.isNotBlank() && it.name.isNotBlank() }
+        .sortedBy { it.name.lowercase() }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.LIST, COLLECTION_FACULTIES)
+      throw e
+    }
+  }
+
+  /**
+   * Loads active departments belonging to [facultyId] from `/departments`
+   * (`facultyId == cleanFacultyId && isActive == true`) using exact Firestore document IDs.
+   */
+  suspend fun loadActiveDepartmentsForFaculty(facultyId: String): Result<List<Department>> =
+    runCatching {
+      val cleanFacultyId = facultyId.trim()
+      if (cleanFacultyId.isBlank()) return@runCatching emptyList()
+      try {
+        val snapshot =
+          db.collection(COLLECTION_DEPARTMENTS)
+            .whereEqualTo("facultyId", cleanFacultyId)
+            .whereEqualTo("isActive", true)
+            .get()
+            .await()
+        snapshot.documents
+          .mapNotNull { it.toDepartmentWithDocId() }
+          .filter {
+            it.isActive &&
+              it.id.isNotBlank() &&
+              it.name.isNotBlank() &&
+              it.facultyId == cleanFacultyId
+          }
+          .sortedBy { it.name.lowercase() }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.LIST, "$COLLECTION_DEPARTMENTS?facultyId=$cleanFacultyId")
+        throw e
+      }
+    }
+
+  /**
+   * Verifies that [facultyId] exists and is active in `/faculties`, [departmentId] exists and is
+   * active in `/departments`, and `department.facultyId == facultyId`.
+   * Returns trimmed `(facultyId, departmentId)` document IDs.
+   */
+  suspend fun validateFacultyAndDepartment(
+    facultyId: String,
+    departmentId: String,
+  ): Pair<String, String> {
+    val cleanFacultyId = facultyId.trim()
+    val cleanDepartmentId = departmentId.trim()
+    require(cleanFacultyId.isNotBlank()) { "Faculty selection is required." }
+    require(cleanDepartmentId.isNotBlank()) { "Department selection is required." }
+
+    val facultyRef = db.collection(COLLECTION_FACULTIES).document(cleanFacultyId)
+    val facultySnap =
+      try {
+        facultyRef.get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, facultyRef.path)
+        throw e
+      }
+    val faculty = facultySnap.takeIf { it.exists() }?.toFacultyWithDocId()
+      ?: throw IllegalArgumentException("Selected faculty is not available. Please refresh and choose an active faculty.")
+    if (!faculty.isActive) {
+      throw IllegalArgumentException("Selected faculty '${faculty.name.ifBlank { cleanFacultyId }}' is inactive.")
+    }
+
+    val departmentRef = db.collection(COLLECTION_DEPARTMENTS).document(cleanDepartmentId)
+    val departmentSnap =
+      try {
+        departmentRef.get().await()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, departmentRef.path)
+        throw e
+      }
+    val department = departmentSnap.takeIf { it.exists() }?.toDepartmentWithDocId()
+      ?: throw IllegalArgumentException("Selected department is not available. Please refresh and choose an active department.")
+    if (!department.isActive) {
+      throw IllegalArgumentException("Selected department '${department.name.ifBlank { cleanDepartmentId }}' is inactive.")
+    }
+    if (department.facultyId != cleanFacultyId) {
+      throw IllegalArgumentException(
+        "Selected department '${department.name.ifBlank { cleanDepartmentId }}' does not belong to '${faculty.name.ifBlank { cleanFacultyId }}'."
+      )
+    }
+    return cleanFacultyId to cleanDepartmentId
   }
 
   /**
@@ -79,6 +191,9 @@ class UserProfileRepository(
       "Academic semester is required (e.g., Semester I)."
     }
 
+    val (cleanFacultyId, cleanDepartmentId) =
+      validateFacultyAndDepartment(facultyId = facultyId, departmentId = departmentId)
+
     val docRef = db.collection(COLLECTION_USERS).document(uid)
     val payload =
       mapOf<String, Any?>(
@@ -87,8 +202,8 @@ class UserProfileRepository(
         "email" to trimmedEmail,
         "studentId" to normalizedStudentId,
         "role" to UserProfile.ROLE_STUDENT,
-        "facultyId" to facultyId.trim(),
-        "departmentId" to departmentId.trim(),
+        "facultyId" to cleanFacultyId,
+        "departmentId" to cleanDepartmentId,
         "yearOfStudy" to yearOfStudy,
         "academicYear" to trimmedAcademicYear,
         "semester" to trimmedSemester,
@@ -112,8 +227,8 @@ class UserProfileRepository(
         email = trimmedEmail,
         studentId = normalizedStudentId,
         role = UserProfile.ROLE_STUDENT,
-        facultyId = facultyId.trim(),
-        departmentId = departmentId.trim(),
+        facultyId = cleanFacultyId,
+        departmentId = cleanDepartmentId,
         yearOfStudy = yearOfStudy,
         academicYear = trimmedAcademicYear,
         semester = trimmedSemester,
@@ -218,13 +333,15 @@ class UserProfileRepository(
     yearOfStudy: Int,
   ): Result<Unit> = runCatching {
     val uid = requireUserId()
+    val (cleanFacultyId, cleanDepartmentId) =
+      validateFacultyAndDepartment(facultyId = facultyId, departmentId = departmentId)
     val docRef = db.collection(COLLECTION_USERS).document(uid)
     val updates =
       mapOf<String, Any?>(
         "fullName" to fullName.trim(),
         "studentId" to studentId.trim().uppercase(),
-        "facultyId" to facultyId.trim(),
-        "departmentId" to departmentId.trim(),
+        "facultyId" to cleanFacultyId,
+        "departmentId" to cleanDepartmentId,
         "yearOfStudy" to yearOfStudy,
         "updatedAt" to FieldValue.serverTimestamp(),
       ).filterValues { it != null }.mapValues { it.value as Any }
@@ -283,12 +400,15 @@ class UserProfileRepository(
       )
     }
 
+    val (cleanFacultyId, cleanDepartmentId) =
+      validateFacultyAndDepartment(facultyId = facultyId, departmentId = departmentId)
+
     val updates =
       mapOf<String, Any>(
         "fullName" to trimmedName,
         "studentId" to normalizedStudentId,
-        "facultyId" to facultyId.trim(),
-        "departmentId" to departmentId.trim(),
+        "facultyId" to cleanFacultyId,
+        "departmentId" to cleanDepartmentId,
         "yearOfStudy" to yearOfStudy,
         "academicYear" to trimmedAcademicYear,
         "semester" to trimmedSemester,
@@ -306,8 +426,8 @@ class UserProfileRepository(
       ) ?: existing.copy(
         fullName = trimmedName,
         studentId = normalizedStudentId,
-        facultyId = facultyId.trim(),
-        departmentId = departmentId.trim(),
+        facultyId = cleanFacultyId,
+        departmentId = cleanDepartmentId,
         yearOfStudy = yearOfStudy,
         academicYear = trimmedAcademicYear,
         semester = trimmedSemester,
@@ -499,6 +619,7 @@ class UserProfileRepository(
   companion object {
     const val COLLECTION_USERS = "users"
     const val COLLECTION_ADMINS = "admins"
+    const val COLLECTION_FACULTIES = "faculties"
     const val COLLECTION_DEPARTMENTS = "departments"
     const val DEFAULT_ACADEMIC_YEAR = "2026/27"
     const val DEFAULT_SEMESTER = "Semester I"

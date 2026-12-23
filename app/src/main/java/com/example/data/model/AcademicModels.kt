@@ -2,6 +2,7 @@ package com.example.data.model
 
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 
@@ -56,9 +57,74 @@ data class Course(
   @ServerTimestamp val updatedAt: Timestamp? = null,
 )
 
+/**
+ * Deserializes a `/faculties/{docId}` snapshot while guaranteeing `id` matches the actual
+ * Firestore document ID and `name`/`description` are trimmed.
+ */
+fun DocumentSnapshot.toFacultyWithDocId(): Faculty? {
+  val parsed = toObject(Faculty::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    ?: return null
+  return parsed.copy(
+    id = id,
+    name = parsed.name.trim(),
+    description = parsed.description.trim(),
+  )
+}
+
+/**
+ * Deserializes a `/departments/{docId}` snapshot while guaranteeing `id` matches the actual
+ * Firestore document ID and `facultyId`/`name`/`description` are trimmed.
+ */
+fun DocumentSnapshot.toDepartmentWithDocId(): Department? {
+  val parsed = toObject(Department::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    ?: return null
+  return parsed.copy(
+    id = id,
+    name = parsed.name.trim(),
+    facultyId = parsed.facultyId.trim(),
+    description = parsed.description.trim(),
+  )
+}
+
+/**
+ * Deserializes a `/teachers/{docId}` snapshot while guaranteeing `id` matches the actual
+ * Firestore document ID and `facultyId`/`departmentId` are trimmed.
+ */
+fun DocumentSnapshot.toTeacherWithDocId(): Teacher? {
+  val parsed = toObject(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    ?: return null
+  return parsed.copy(
+    id = id,
+    facultyId = parsed.facultyId.trim(),
+    departmentId = parsed.departmentId.trim(),
+  )
+}
+
+/**
+ * Deserializes a `/courses/{docId}` snapshot while guaranteeing `id` matches the actual
+ * Firestore document ID, string reference IDs are trimmed, and numeric `yearOfStudy` is safe.
+ */
+fun DocumentSnapshot.toCourseWithDocId(): Course? {
+  val parsed = toObject(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    ?: return null
+  val rawYear = (get("yearOfStudy") as? Number)?.toInt() ?: parsed.yearOfStudy
+  return parsed.copy(
+    id = id,
+    teacherId = parsed.teacherId.trim(),
+    departmentId = parsed.departmentId.trim(),
+    semesterId = parsed.semesterId.trim(),
+    academicYear = parsed.academicYear.trim(),
+    yearOfStudy = rawYear,
+    semester = parsed.semester.trim(),
+  )
+}
+
 object CourseAssignmentOptions {
   const val SEMESTER_1 = "Semester 1"
   const val SEMESTER_2 = "Semester 2"
+
+  private val SEMESTER_1_VARIANTS = listOf("Semester 1", "Semester I", "semester 1", "semester i", "1")
+  private val SEMESTER_2_VARIANTS = listOf("Semester 2", "Semester II", "semester 2", "semester ii", "2")
 
   val YEAR_OF_STUDY_OPTIONS: List<Pair<Int, String>> =
     listOf(
@@ -88,6 +154,17 @@ object CourseAssignmentOptions {
     }
   }
 
+  /**
+   * Returns all Firestore-rule-equivalent semester labels for `whereIn("semester", ...)` queries
+   * so legacy course records saved as `"Semester I"` / `"semester 1"` / `"1"` remain visible.
+   */
+  fun semesterQueryVariants(raw: String): List<String> =
+    when (normalizeSemesterLabel(raw)) {
+      SEMESTER_1 -> SEMESTER_1_VARIANTS
+      SEMESTER_2 -> SEMESTER_2_VARIANTS
+      else -> raw.trim().takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+    }
+
   fun resolveCourseSemesterLabel(course: Course): String {
     if (course.semester.isNotBlank()) return normalizeSemesterLabel(course.semester)
     val fromId = normalizeSemesterLabel(course.semesterId)
@@ -107,7 +184,7 @@ object CourseAssignmentOptions {
 
   fun isEligibleForStudent(course: Course, student: UserProfile): Boolean {
     if (!course.isActive) return false
-    if (course.departmentId != student.departmentId) return false
+    if (course.departmentId.trim() != student.departmentId.trim()) return false
     val courseYear = course.yearOfStudy ?: return false
     if (courseYear != student.yearOfStudy) return false
     val courseSemester = normalizeSemesterLabel(course.semester)

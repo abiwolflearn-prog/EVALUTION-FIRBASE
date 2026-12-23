@@ -90,6 +90,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -98,6 +99,8 @@ import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.auth.GoogleCredentialAuthHelper
+import com.example.data.model.Department
+import com.example.data.model.Faculty
 import com.example.data.model.UserProfile
 import com.example.ui.auth.AuthSessionState
 import com.example.ui.auth.AuthViewModel
@@ -133,37 +136,7 @@ private val EVALUATION_PILLARS = listOf(
   "06" to "Professionalism & Ethics",
 )
 
-internal val WCU_FACULTIES_AND_DEPTS = mapOf(
-  "fac_eng_tech" to ("College of Engineering and Technology (CET)" to listOf(
-    "dep_se" to "Software Engineering (SEng)",
-    "dep_cs" to "Computer Science (CS)",
-    "dep_it" to "Information Technology (IT)",
-    "dep_ece" to "Electrical and Computer Engineering (ECE)",
-    "dep_civil" to "Civil Engineering (CEng)",
-  )),
-  "fac_nat_comp" to ("College of Natural and Computational Sciences (CNCS)" to listOf(
-    "dep_math" to "Mathematics (MATH)",
-    "dep_stat" to "Statistics (STAT)",
-  )),
-  "fac_med_health" to ("College of Medicine and Health Sciences (CMHS)" to listOf(
-    "dep_nurs" to "Comprehensive Nursing (NURS)",
-    "dep_ph" to "Public Health Officer (PH)",
-  )),
-  "fac_bus_econ" to ("College of Business and Economics (CBE)" to listOf(
-    "dep_acct" to "Accounting and Finance (ACCT)",
-    "dep_mgmt" to "Management (MGMT)",
-  )),
-  "fac_soc_hum" to ("College of Social Sciences and Humanities (CSSH)" to listOf(
-    "dep_law" to "School of Law (LAW)",
-  )),
-  "fac_agri" to ("College of Agricultural Sciences (CANR)" to listOf(
-    "dep_plant" to "Plant Science (PLSC)",
-  )),
-)
-
 internal val WCU_SEMESTER_OPTIONS = listOf("Semester I", "Semester II", "Summer")
-
-private val FACULTIES_AND_DEPTS = WCU_FACULTIES_AND_DEPTS
 
 private val PHASE2_FILES = listOf(
   "app/google-services.json" to "Provisioned Firebase Android config (project: gen-lang-client-0559010770)",
@@ -209,6 +182,11 @@ fun WcuPhase2AppRoot(
   val isBusy by authViewModel.isBusy.collectAsStateWithLifecycle()
   val feedbackBanner by authViewModel.feedbackBanner.collectAsStateWithLifecycle()
   val clearCredentialSignal by authViewModel.clearCredentialSignal.collectAsStateWithLifecycle()
+  val activeFaculties by authViewModel.activeFaculties.collectAsStateWithLifecycle()
+  val activeDepartments by authViewModel.activeDepartments.collectAsStateWithLifecycle()
+  val isLoadingFaculties by authViewModel.isLoadingFaculties.collectAsStateWithLifecycle()
+  val isLoadingDepartments by authViewModel.isLoadingDepartments.collectAsStateWithLifecycle()
+  val catalogError by authViewModel.catalogError.collectAsStateWithLifecycle()
 
   LaunchedEffect(clearCredentialSignal) {
     if (clearCredentialSignal > 0L) {
@@ -321,9 +299,13 @@ fun WcuPhase2AppRoot(
         onStudentEmailRegister = authViewModel::registerStudentWithEmailAndPassword,
         onCompleteRegistration = authViewModel::completeStudentRegistration,
         onSendPasswordReset = authViewModel::sendPasswordResetEmail,
-        onDemoStudentLogin = authViewModel::loginAsDemoStudent,
-        onDemoAdminLogin = authViewModel::loginAsDemoDepartmentAdmin,
-        onDemoSuperAdminLogin = authViewModel::loginAsDemoSuperAdmin,
+        faculties = activeFaculties,
+        departments = activeDepartments,
+        isLoadingFaculties = isLoadingFaculties,
+        isLoadingDepartments = isLoadingDepartments,
+        catalogError = catalogError,
+        onLoadFaculties = authViewModel::loadRegistrationFaculties,
+        onSelectFaculty = authViewModel::loadRegistrationDepartments,
       )
     }
 
@@ -341,9 +323,13 @@ fun WcuPhase2AppRoot(
         onStudentEmailRegister = authViewModel::registerStudentWithEmailAndPassword,
         onCompleteRegistration = authViewModel::completeStudentRegistration,
         onSendPasswordReset = authViewModel::sendPasswordResetEmail,
-        onDemoStudentLogin = authViewModel::loginAsDemoStudent,
-        onDemoAdminLogin = authViewModel::loginAsDemoDepartmentAdmin,
-        onDemoSuperAdminLogin = authViewModel::loginAsDemoSuperAdmin,
+        faculties = activeFaculties,
+        departments = activeDepartments,
+        isLoadingFaculties = isLoadingFaculties,
+        isLoadingDepartments = isLoadingDepartments,
+        catalogError = catalogError,
+        onLoadFaculties = authViewModel::loadRegistrationFaculties,
+        onSelectFaculty = authViewModel::loadRegistrationDepartments,
       )
     }
   }
@@ -1193,9 +1179,6 @@ fun WcuUniversityBanner(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WelcomePreviewScreen(
-  onDemoStudentLogin: () -> Unit = {},
-  onDemoAdminLogin: () -> Unit = {},
-  onDemoSuperAdminLogin: () -> Unit = {},
   onStudentLogin: () -> Unit = {},
   onStudentRegister: () -> Unit = {},
   onAdminLogin: () -> Unit = {},
@@ -1301,67 +1284,6 @@ fun WelcomePreviewScreen(
             Icon(Icons.Default.Lock, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
             Text(stringResource(R.string.admin_sign_in))
-          }
-        }
-      }
-    }
-
-    // Quick Demo Login Section — Strictly Development/Testing Builds Only (BuildConfig.DEBUG)
-    if (BuildConfig.DEBUG) {
-      item {
-        Card(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(16.dp),
-        ) {
-          Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Text(
-              text = "Instant Demo Access (Debug Only)",
-              style = MaterialTheme.typography.titleSmall,
-              fontWeight = FontWeight.Bold,
-            )
-            Button(
-              onClick = onDemoStudentLogin,
-              modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp)
-                .testTag("demo_student_login_button"),
-              shape = RoundedCornerShape(12.dp),
-            ) {
-              Icon(Icons.Default.School, contentDescription = null)
-              Spacer(modifier = Modifier.width(8.dp))
-              Text("Demo Student Login")
-            }
-
-            Button(
-              onClick = onDemoAdminLogin,
-              modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp)
-                .testTag("demo_admin_login_button"),
-              colors = ButtonDefaults.buttonColors(containerColor = WcuNavy800, contentColor = WcuWhite),
-              shape = RoundedCornerShape(12.dp),
-            ) {
-              Icon(Icons.Default.VerifiedUser, contentDescription = null)
-              Spacer(modifier = Modifier.width(8.dp))
-              Text("Demo Admin Login (Department Admin)")
-            }
-
-            Button(
-              onClick = onDemoSuperAdminLogin,
-              modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp)
-                .testTag("demo_super_admin_login_button"),
-              colors = ButtonDefaults.buttonColors(containerColor = WcuNavy900, contentColor = WcuGold500),
-              shape = RoundedCornerShape(12.dp),
-            ) {
-              Icon(Icons.Default.Security, contentDescription = null)
-              Spacer(modifier = Modifier.width(8.dp))
-              Text("Demo Super Admin Login")
-            }
           }
         }
       }
@@ -1512,7 +1434,11 @@ fun LoginPreviewScreen(
               singleLine = true,
               isError = adminEmailError != null,
               supportingText = adminEmailError?.let { err -> { Text(err) } },
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+              keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Email,
+              ),
               modifier = Modifier
                 .fillMaxWidth()
                 .testTag("admin_login_email_input"),
@@ -1533,7 +1459,11 @@ fun LoginPreviewScreen(
               } else {
                 PasswordVisualTransformation()
               },
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Password,
+              ),
               trailingIcon = {
                 IconButton(
                   onClick = { adminPasswordVisible = !adminPasswordVisible },
@@ -1618,7 +1548,11 @@ fun LoginPreviewScreen(
               label = { Text("Student Email (@wcu.edu.et or @gmail.com)") },
               placeholder = { Text("student.name@wcu.edu.et or @gmail.com") },
               singleLine = true,
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+              keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Email,
+              ),
               modifier = Modifier
                 .fillMaxWidth()
                 .testTag("student_login_email_input"),
@@ -1634,7 +1568,11 @@ fun LoginPreviewScreen(
               } else {
                 PasswordVisualTransformation()
               },
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Password,
+              ),
               trailingIcon = {
                 IconButton(onClick = { passwordVisible = !passwordVisible }) {
                   Icon(
@@ -1649,7 +1587,7 @@ fun LoginPreviewScreen(
             )
 
             Button(
-              onClick = { onStudentEmailLogin(studentEmail, studentPassword) },
+              onClick = { onStudentEmailLogin(studentEmail.trim(), studentPassword) },
               enabled = !isBusy,
               modifier = Modifier
                 .fillMaxWidth()
@@ -1711,6 +1649,13 @@ fun RegisterPreviewScreen(
   onboardingState: AuthSessionState.NeedsStudentOnboarding?,
   isBusy: Boolean,
   feedbackBanner: Pair<Boolean, String>?,
+  faculties: List<Faculty> = emptyList(),
+  departments: List<Department> = emptyList(),
+  isLoadingFaculties: Boolean = false,
+  isLoadingDepartments: Boolean = false,
+  catalogError: String? = null,
+  onLoadFaculties: () -> Unit = {},
+  onSelectFaculty: (String) -> Unit = {},
   onClearBanner: () -> Unit,
   onStudentEmailRegister: (String, String, String, String, String, String, String, Int, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
   onSubmitProfile: (String, String, String, String, String, Int, String, String) -> Unit,
@@ -1727,12 +1672,8 @@ fun RegisterPreviewScreen(
   var confirmPassword by rememberSaveable { mutableStateOf("") }
   var passwordVisible by rememberSaveable { mutableStateOf(false) }
 
-  val facultyKeys = FACULTIES_AND_DEPTS.keys.toList()
-  var selectedFacultyId by rememberSaveable { mutableStateOf(facultyKeys.first()) }
-  val availableDepts = FACULTIES_AND_DEPTS[selectedFacultyId]?.second.orEmpty()
-  var selectedDepartmentId by remember(selectedFacultyId) {
-    mutableStateOf(availableDepts.firstOrNull()?.first.orEmpty())
-  }
+  var selectedFacultyId by rememberSaveable { mutableStateOf("") }
+  var selectedDepartmentId by rememberSaveable { mutableStateOf("") }
   var selectedYear by rememberSaveable { mutableStateOf(3) }
   var academicYear by rememberSaveable { mutableStateOf("2026/27") }
   var selectedSemester by rememberSaveable { mutableStateOf(WCU_SEMESTER_OPTIONS.first()) }
@@ -1740,6 +1681,43 @@ fun RegisterPreviewScreen(
   var facultyExpanded by remember { mutableStateOf(false) }
   var deptExpanded by remember { mutableStateOf(false) }
   var semesterExpanded by remember { mutableStateOf(false) }
+
+  LaunchedEffect(Unit) {
+    onLoadFaculties()
+  }
+
+  LaunchedEffect(faculties) {
+    if (faculties.isEmpty()) {
+      selectedFacultyId = ""
+      selectedDepartmentId = ""
+    } else if (faculties.none { it.id == selectedFacultyId }) {
+      selectedFacultyId = faculties.first().id
+      selectedDepartmentId = ""
+    }
+  }
+
+  LaunchedEffect(selectedFacultyId) {
+    selectedDepartmentId = ""
+    if (selectedFacultyId.isNotBlank()) {
+      onSelectFaculty(selectedFacultyId)
+    }
+  }
+
+  LaunchedEffect(departments, selectedFacultyId) {
+    val matchingDepts = departments.filter { it.facultyId == selectedFacultyId }
+    if (matchingDepts.none { it.id == selectedDepartmentId }) {
+      selectedDepartmentId = matchingDepts.firstOrNull()?.id.orEmpty()
+    }
+  }
+
+  val selectedFaculty = faculties.firstOrNull { it.id == selectedFacultyId }
+  val availableDepts = departments.filter { it.facultyId == selectedFacultyId && it.isActive }
+  val selectedDepartment = availableDepts.firstOrNull { it.id == selectedDepartmentId }
+  val canSubmitAcademicSelection =
+    !isLoadingFaculties &&
+      !isLoadingDepartments &&
+      selectedFaculty != null &&
+      selectedDepartment != null
 
   LazyColumn(
     modifier = Modifier
@@ -1817,7 +1795,11 @@ fun RegisterPreviewScreen(
             label = { Text("Student Email (@wcu.edu.et or @gmail.com)") },
             placeholder = { Text("student.name@wcu.edu.et or @gmail.com") },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            keyboardOptions = KeyboardOptions(
+              capitalization = KeyboardCapitalization.None,
+              autoCorrectEnabled = false,
+              keyboardType = KeyboardType.Email,
+            ),
             modifier = Modifier
               .fillMaxWidth()
               .testTag("register_email_input"),
@@ -1834,7 +1816,11 @@ fun RegisterPreviewScreen(
               } else {
                 PasswordVisualTransformation()
               },
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Password,
+              ),
               trailingIcon = {
                 IconButton(onClick = { passwordVisible = !passwordVisible }) {
                   Icon(
@@ -1858,7 +1844,11 @@ fun RegisterPreviewScreen(
               } else {
                 PasswordVisualTransformation()
               },
-              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+              keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Password,
+              ),
               modifier = Modifier
                 .fillMaxWidth()
                 .testTag("register_confirm_password_input"),
@@ -1876,31 +1866,81 @@ fun RegisterPreviewScreen(
               .testTag("register_student_id_input"),
           )
 
+          if (catalogError != null) {
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Text(
+                  text = catalogError,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                  modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                  onClick = {
+                    if (selectedFacultyId.isNotBlank() && faculties.isNotEmpty()) {
+                      onSelectFaculty(selectedFacultyId)
+                    } else {
+                      onLoadFaculties()
+                    }
+                  },
+                  modifier = Modifier.testTag("register_retry_catalog_button"),
+                ) {
+                  Text("Retry")
+                }
+              }
+            }
+          }
+
           ExposedDropdownMenuBox(
-            expanded = facultyExpanded,
-            onExpandedChange = { facultyExpanded = !facultyExpanded },
+            expanded = facultyExpanded && faculties.isNotEmpty() && !isLoadingFaculties,
+            onExpandedChange = {
+              if (faculties.isNotEmpty() && !isLoadingFaculties) {
+                facultyExpanded = !facultyExpanded
+              }
+            },
           ) {
             OutlinedTextField(
-              value = FACULTIES_AND_DEPTS[selectedFacultyId]?.first.orEmpty(),
+              value =
+                when {
+                  isLoadingFaculties -> "Loading faculties..."
+                  selectedFaculty != null -> selectedFaculty.name
+                  faculties.isEmpty() -> "No active faculties available"
+                  else -> "Select College / Faculty"
+                },
               onValueChange = {},
               readOnly = true,
+              enabled = !isLoadingFaculties && faculties.isNotEmpty(),
               label = { Text("College / Faculty") },
               trailingIcon = {
-                ExposedDropdownMenuDefaults.TrailingIcon(expanded = facultyExpanded)
+                ExposedDropdownMenuDefaults.TrailingIcon(
+                  expanded = facultyExpanded && faculties.isNotEmpty(),
+                )
               },
               modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .testTag("register_faculty_dropdown"),
             )
             ExposedDropdownMenu(
-              expanded = facultyExpanded,
+              expanded = facultyExpanded && faculties.isNotEmpty(),
               onDismissRequest = { facultyExpanded = false },
             ) {
-              FACULTIES_AND_DEPTS.forEach { (facId, pair) ->
+              faculties.forEach { faculty ->
                 DropdownMenuItem(
-                  text = { Text(pair.first) },
+                  text = { Text(faculty.name) },
                   onClick = {
-                    selectedFacultyId = facId
+                    if (selectedFacultyId != faculty.id) {
+                      selectedFacultyId = faculty.id
+                      selectedDepartmentId = ""
+                    }
                     facultyExpanded = false
                   },
                 )
@@ -1909,32 +1949,57 @@ fun RegisterPreviewScreen(
           }
 
           ExposedDropdownMenuBox(
-            expanded = deptExpanded,
-            onExpandedChange = { deptExpanded = !deptExpanded },
+            expanded = deptExpanded && availableDepts.isNotEmpty() && !isLoadingDepartments,
+            onExpandedChange = {
+              if (availableDepts.isNotEmpty() && !isLoadingDepartments) {
+                deptExpanded = !deptExpanded
+              }
+            },
           ) {
-            val selectedDeptLabel =
-              availableDepts.firstOrNull { it.first == selectedDepartmentId }?.second.orEmpty()
             OutlinedTextField(
-              value = selectedDeptLabel,
+              value =
+                when {
+                  isLoadingDepartments -> "Loading departments..."
+                  selectedFaculty == null -> "Select a faculty first"
+                  selectedDepartment != null -> selectedDepartment.name
+                  availableDepts.isEmpty() -> "No active departments available"
+                  else -> "Select Academic Department"
+                },
               onValueChange = {},
               readOnly = true,
+              enabled = !isLoadingDepartments && availableDepts.isNotEmpty(),
               label = { Text("Academic Department") },
+              supportingText =
+                if (!isLoadingDepartments && selectedFaculty != null && availableDepts.isEmpty()) {
+                  {
+                    Text(
+                      "No active departments exist under ${selectedFaculty.name}. Please choose another faculty or contact an administrator.",
+                      color = MaterialTheme.colorScheme.error,
+                    )
+                  }
+                } else {
+                  null
+                },
+              isError = !isLoadingDepartments && selectedFaculty != null && availableDepts.isEmpty(),
               trailingIcon = {
-                ExposedDropdownMenuDefaults.TrailingIcon(expanded = deptExpanded)
+                ExposedDropdownMenuDefaults.TrailingIcon(
+                  expanded = deptExpanded && availableDepts.isNotEmpty(),
+                )
               },
               modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .testTag("register_department_dropdown"),
             )
             ExposedDropdownMenu(
-              expanded = deptExpanded,
+              expanded = deptExpanded && availableDepts.isNotEmpty(),
               onDismissRequest = { deptExpanded = false },
             ) {
-              availableDepts.forEach { (depId, depName) ->
+              availableDepts.forEach { dept ->
                 DropdownMenuItem(
-                  text = { Text(depName) },
+                  text = { Text(dept.name) },
                   onClick = {
-                    selectedDepartmentId = depId
+                    selectedDepartmentId = dept.id
                     deptExpanded = false
                   },
                 )
@@ -2006,6 +2071,9 @@ fun RegisterPreviewScreen(
 
           Button(
             onClick = {
+              val facId = selectedFaculty?.id.orEmpty()
+              val depId = selectedDepartment?.id.orEmpty()
+              if (facId.isBlank() || depId.isBlank()) return@Button
               if (onboardingState == null) {
                 onStudentEmailRegister(
                   fullName,
@@ -2013,8 +2081,8 @@ fun RegisterPreviewScreen(
                   password,
                   confirmPassword,
                   studentId,
-                  selectedFacultyId,
-                  selectedDepartmentId,
+                  facId,
+                  depId,
                   selectedYear,
                   academicYear,
                   selectedSemester,
@@ -2024,15 +2092,15 @@ fun RegisterPreviewScreen(
                   fullName,
                   email,
                   studentId,
-                  selectedFacultyId,
-                  selectedDepartmentId,
+                  facId,
+                  depId,
                   selectedYear,
                   academicYear,
                   selectedSemester,
                 )
               }
             },
-            enabled = !isBusy,
+            enabled = !isBusy && canSubmitAcademicSelection,
             modifier = Modifier
               .fillMaxWidth()
               .height(50.dp)
@@ -2145,7 +2213,11 @@ fun ForgotPasswordPreviewScreen(
               )
             },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            keyboardOptions = KeyboardOptions(
+              capitalization = KeyboardCapitalization.None,
+              autoCorrectEnabled = false,
+              keyboardType = KeyboardType.Email,
+            ),
             modifier = Modifier
               .fillMaxWidth()
               .testTag("forgot_password_email_input"),

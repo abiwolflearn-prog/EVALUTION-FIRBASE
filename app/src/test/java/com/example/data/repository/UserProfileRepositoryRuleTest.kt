@@ -18,9 +18,63 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Before
 import org.junit.Test
 
 class UserProfileRepositoryRuleTest : FirestoreEmulatorTestBase() {
+
+  @Before
+  fun seedBaselineCatalog() = runBlocking {
+    val docs =
+      listOf(
+        "faculties/fac_eng_tech" to mapOf("id" to "fac_eng_tech", "name" to "College of Engineering and Technology", "description" to "CET", "isActive" to true),
+        "faculties/fac_med_health" to mapOf("id" to "fac_med_health", "name" to "College of Medicine and Health Sciences", "description" to "CMHS", "isActive" to true),
+        "faculties/fac_bus_econ" to mapOf("id" to "fac_bus_econ", "name" to "College of Business and Economics", "description" to "CBE", "isActive" to true),
+        "departments/dep_se" to mapOf("id" to "dep_se", "name" to "Software Engineering", "facultyId" to "fac_eng_tech", "description" to "SE", "isActive" to true),
+        "departments/dep_cs" to mapOf("id" to "dep_cs", "name" to "Computer Science", "facultyId" to "fac_eng_tech", "description" to "CS", "isActive" to true),
+        "departments/dep_nurs" to mapOf("id" to "dep_nurs", "name" to "Comprehensive Nursing", "facultyId" to "fac_med_health", "description" to "Nursing", "isActive" to true),
+        "departments/dep_acct" to mapOf("id" to "dep_acct", "name" to "Accounting and Finance", "facultyId" to "fac_bus_econ", "description" to "Accounting", "isActive" to true),
+      )
+    withContext(Dispatchers.IO) {
+      val writes = org.json.JSONArray()
+      for ((path, data) in docs) {
+        val fields = org.json.JSONObject()
+        for ((k, v) in data) {
+          when (v) {
+            is String -> fields.put(k, org.json.JSONObject().put("stringValue", v))
+            is Boolean -> fields.put(k, org.json.JSONObject().put("booleanValue", v))
+          }
+        }
+        writes.put(
+          org.json.JSONObject().put(
+            "update",
+            org.json.JSONObject()
+              .put("name", "projects/$PROJECT_ID/databases/$databaseId/documents/$path")
+              .put("fields", fields),
+          )
+        )
+      }
+      val url =
+        java.net.URL(
+          "http://$EMULATOR_HOST:$FIRESTORE_PORT/v1/projects/$PROJECT_ID/databases/$databaseId/documents:commit"
+        )
+      val conn =
+        (url.openConnection() as java.net.HttpURLConnection).apply {
+          requestMethod = "POST"
+          doOutput = true
+          setRequestProperty("Content-Type", "application/json")
+          setRequestProperty("Authorization", "Bearer owner")
+        }
+      conn.outputStream.use { it.write(org.json.JSONObject().put("writes", writes).toString().toByteArray(Charsets.UTF_8)) }
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        val err = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+        conn.disconnect()
+        error("Failed to seed baseline catalog in emulator (HTTP $code): $err")
+      }
+      conn.disconnect()
+    }
+  }
 
   @Test
   fun `1 firebase initialization configures named database and auth`() {

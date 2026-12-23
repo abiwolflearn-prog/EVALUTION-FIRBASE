@@ -512,6 +512,235 @@ class DepartmentCourseAssignmentRuleTest : FirestoreEmulatorTestBase() {
       assertEquals(tchEligibleId, submitted.teacherId)
     }
 
+  @Test
+  fun `3 dept admin creates teacher and course and student sees canonical legacy and missing-id records`() =
+    runBlocking {
+      val s = UUID.randomUUID().toString().take(6)
+      val facId = "fac_e2e_$s"
+      val deptId = "dep_cs_e2e_$s"
+      val sem1Id = "sem_2026_1_e2e_$s"
+      val tchActiveId = "tch_e2e_act_$s"
+      val tchInactiveId = "tch_e2e_inact_$s"
+      val tchMissingIdField = "tch_e2e_noid_$s"
+      val crsCanonId = "crs_e2e_canon_$s"
+      val crsLegacyId = "crs_e2e_leg_$s"
+
+      val deptAdminEmail = "dept_cs_e2e_$s@wcu.edu.et"
+      val deptAdminUid = signInVerifiedTestUser(deptAdminEmail)
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val adminRepo = AdminManagementRepository(firestore, auth)
+      val userRepo = UserProfileRepository(firestore, auth)
+      val studentRepo = StudentDashboardRepository(firestore, auth)
+      val dirRepo = AcademicDirectoryRepository(firestore, auth)
+
+      withTimeout(TIMEOUT_MS) {
+        adminRepo.upsertFaculty(facId, "Engineering and Technology", "CET").getOrThrow()
+        adminRepo.upsertDepartment(deptId, "Computer Science", facId, "CS").getOrThrow()
+        adminRepo.upsertSemester(sem1Id, "Semester 1", "2026/27", isActive = true, isEvaluationOpen = true).getOrThrow()
+        adminRepo.createDepartmentAdminAccount(
+          targetUid = deptAdminUid,
+          fullName = "CS Department Head",
+          email = deptAdminEmail,
+          facultyId = facId,
+          departmentId = deptId,
+        ).getOrThrow()
+      }
+
+      // 1. Department Admin creates active teacher and inactive teacher (and blank specialization is rejected)
+      signInVerifiedTestUser(deptAdminEmail)
+      withTimeout(TIMEOUT_MS) {
+        val blankSpecResult =
+          adminRepo.upsertTeacher(
+            teacherId = "tch_bad_spec_$s",
+            fullName = "Dr. Blank Spec",
+            email = "badspec.$s@wcu.edu.et",
+            facultyId = facId,
+            departmentId = deptId,
+            specialization = " ",
+            isActive = true,
+            actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
+            actorAssignedDepartmentId = deptId,
+          )
+        assertTrue("Blank specialization must fail validation", blankSpecResult.isFailure)
+
+        val createdTeacher =
+          adminRepo.upsertTeacher(
+            teacherId = tchActiveId,
+            fullName = "Dr. Abebe Kebede",
+            email = "abebe.$s@wcu.edu.et",
+            facultyId = facId,
+            departmentId = deptId,
+            specialization = "Distributed Systems",
+            isActive = true,
+            actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
+            actorAssignedDepartmentId = deptId,
+          ).getOrThrow()
+        assertEquals(tchActiveId, createdTeacher.id)
+        assertEquals(deptId, createdTeacher.departmentId)
+        assertTrue(createdTeacher.isActive)
+
+        adminRepo.upsertTeacher(
+          teacherId = tchInactiveId,
+          fullName = "Dr. Archived",
+          email = "arch.$s@wcu.edu.et",
+          facultyId = facId,
+          departmentId = deptId,
+          specialization = "Legacy",
+          isActive = false,
+          actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
+          actorAssignedDepartmentId = deptId,
+        ).getOrThrow()
+
+        // 2. Assigning an inactive teacher to a new course is blocked
+        val inactiveAssignResult =
+          adminRepo.upsertCourse(
+            courseId = "crs_inact_assign_$s",
+            courseCode = "COSC399",
+            courseName = "Should Reject Inactive Teacher",
+            teacherId = tchInactiveId,
+            departmentId = deptId,
+            semesterId = sem1Id,
+            academicYear = "2026/27",
+            isActive = true,
+            actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
+            actorAssignedDepartmentId = deptId,
+            yearOfStudy = 3,
+            semester = CourseAssignmentOptions.SEMESTER_1,
+          )
+        assertTrue("Assigning inactive teacher to a new course must fail", inactiveAssignResult.isFailure)
+
+        // 3. Assign active teacher using actual Firestore doc ID + dept + year + semester
+        val createdCourse =
+          adminRepo.upsertCourse(
+            courseId = crsCanonId,
+            courseCode = "COSC301",
+            courseName = "Data Structures & Algorithms",
+            teacherId = createdTeacher.id,
+            departmentId = " $deptId ",
+            semesterId = sem1Id,
+            academicYear = "2026/27",
+            isActive = true,
+            actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
+            actorAssignedDepartmentId = " $deptId ",
+            yearOfStudy = 3,
+            semester = CourseAssignmentOptions.SEMESTER_1,
+          ).getOrThrow()
+        assertEquals(tchActiveId, createdCourse.teacherId)
+        assertEquals(deptId, createdCourse.departmentId)
+      }
+
+      // 4. Seed a legacy teacher with missing 'id' field and a legacy course with "Semester I" & missing 'id' field
+      seedRawDocumentInEmulator(
+        collection = "teachers",
+        documentId = tchMissingIdField,
+        fields =
+          org.json.JSONObject()
+            .put("fullName", org.json.JSONObject().put("stringValue", "Dr. Legacy No-ID"))
+            .put("email", org.json.JSONObject().put("stringValue", "legacy.$s@wcu.edu.et"))
+            .put("profileImage", org.json.JSONObject().put("stringValue", ""))
+            .put("facultyId", org.json.JSONObject().put("stringValue", facId))
+            .put("departmentId", org.json.JSONObject().put("stringValue", deptId))
+            .put("specialization", org.json.JSONObject().put("stringValue", "Databases"))
+            .put("isActive", org.json.JSONObject().put("booleanValue", true)),
+      )
+      seedRawDocumentInEmulator(
+        collection = "courses",
+        documentId = crsLegacyId,
+        fields =
+          org.json.JSONObject()
+            .put("courseCode", org.json.JSONObject().put("stringValue", "COSC302"))
+            .put("courseName", org.json.JSONObject().put("stringValue", "Operating Systems"))
+            .put("teacherId", org.json.JSONObject().put("stringValue", tchMissingIdField))
+            .put("departmentId", org.json.JSONObject().put("stringValue", deptId))
+            .put("semesterId", org.json.JSONObject().put("stringValue", sem1Id))
+            .put("academicYear", org.json.JSONObject().put("stringValue", "2026/27"))
+            .put("yearOfStudy", org.json.JSONObject().put("integerValue", "3"))
+            .put("semester", org.json.JSONObject().put("stringValue", "Semester I"))
+            .put("isActive", org.json.JSONObject().put("booleanValue", true)),
+      )
+
+      // 5. Register & approve student in same department, year 3, Semester 1
+      val studentEmail = "stu_e2e_$s@wcu.edu.et"
+      val studentUid = signInVerifiedTestUser(studentEmail)
+      withTimeout(TIMEOUT_MS) {
+        userRepo.createStudentProfile(
+          fullName = "E2E CS Student",
+          email = studentEmail,
+          studentId = "WCU/4040/16",
+          facultyId = facId,
+          departmentId = deptId,
+          yearOfStudy = 3,
+          academicYear = "2026/27",
+          semester = "Semester 1",
+        ).getOrThrow()
+      }
+
+      signInVerifiedAdminTestUser(TEST_SUPER_ADMIN_EMAIL)
+      val superAdmin = checkNotNull(userRepo.resolveAdminAccountRecord().getOrThrow())
+      val approvedProfile =
+        withTimeout(TIMEOUT_MS) {
+          adminRepo.reviewStudentAcademicRegistration(studentUid, approve = true, adminRecord = superAdmin).getOrThrow()
+        }
+
+      // 6. Verify student sees BOTH canonical and legacy courses & teachers in dashboard, realtime stream, and directory
+      signInVerifiedTestUser(studentEmail)
+      val expectedCourses = setOf(crsCanonId, crsLegacyId)
+      val expectedTeachers = setOf(tchActiveId, tchMissingIdField)
+
+      val dashboard = withTimeout(TIMEOUT_MS) { studentRepo.loadStudentDashboard(studentUid).getOrThrow() }
+      assertEquals(2, dashboard.totalEligibleCourses)
+      assertEquals(2, dashboard.totalAvailableTeachers)
+      assertEquals(expectedCourses, dashboard.pendingEvaluations.map { it.course.id }.toSet())
+      assertEquals(expectedTeachers, dashboard.availableTeachers.map { it.id }.toSet())
+
+      val streamed = withTimeout(TIMEOUT_MS) { studentRepo.observeStudentDashboard(approvedProfile).first() }
+      assertEquals(expectedCourses, streamed.pendingEvaluations.map { it.course.id }.toSet())
+      assertEquals(expectedTeachers, streamed.availableTeachers.map { it.id }.toSet())
+
+      val directory =
+        withTimeout(TIMEOUT_MS) {
+          dirRepo.loadAcademicDirectorySnapshot(studentUid = studentUid, studentProfile = approvedProfile).getOrThrow()
+        }
+      assertEquals(expectedCourses, directory.courses.map { it.id }.toSet())
+      assertTrue(directory.teachers.map { it.id }.containsAll(expectedTeachers))
+    }
+
+  private suspend fun seedRawDocumentInEmulator(
+    collection: String,
+    documentId: String,
+    fields: org.json.JSONObject,
+  ) =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+      val updateDoc =
+        org.json.JSONObject()
+          .put("name", "projects/$PROJECT_ID/databases/$databaseId/documents/$collection/$documentId")
+          .put("fields", fields)
+      val body =
+        org.json.JSONObject()
+          .put("writes", org.json.JSONArray().put(org.json.JSONObject().put("update", updateDoc)))
+          .toString()
+      val url =
+        java.net.URL(
+          "http://$EMULATOR_HOST:$FIRESTORE_PORT/v1/projects/$PROJECT_ID/databases/$databaseId/documents:commit"
+        )
+      val conn =
+        (url.openConnection() as java.net.HttpURLConnection).apply {
+          requestMethod = "POST"
+          doOutput = true
+          setRequestProperty("Content-Type", "application/json")
+          setRequestProperty("Authorization", "Bearer owner")
+        }
+      conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        val err = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+        conn.disconnect()
+        error("Failed to seed raw document $collection/$documentId (HTTP $code): $err")
+      }
+      conn.disconnect()
+    }
+
   private suspend fun assertPermissionDenied(message: String, block: suspend () -> Unit) {
     try {
       withTimeout(TIMEOUT_MS) { block() }

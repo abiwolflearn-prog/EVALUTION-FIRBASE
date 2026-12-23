@@ -5,11 +5,11 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.AdminAccountRecord
+import com.example.data.model.Department
+import com.example.data.model.Faculty
 import com.example.data.model.UserProfile
-import com.example.data.model.WcuDemoDataProvider
 import com.example.data.repository.UserProfileRepository
 import com.google.firebase.Firebase
 import com.google.firebase.auth.EmailAuthProvider
@@ -75,10 +75,8 @@ sealed interface AuthSessionState {
 object RoleAccessGuard {
   fun canAccessStudentGraph(
     state: AuthSessionState,
-    demoModeAllowed: Boolean = BuildConfig.DEBUG,
   ): Boolean {
     return state is AuthSessionState.AuthenticatedStudent &&
-      (demoModeAllowed || !WcuDemoDataProvider.hasDemoUidPrefix(state.profile.uid)) &&
       state.emailVerified &&
       state.profile.isActive &&
       state.profile.role == UserProfile.ROLE_STUDENT &&
@@ -87,20 +85,16 @@ object RoleAccessGuard {
 
   fun canAccessApprovedStudentFeatures(
     state: AuthSessionState,
-    demoModeAllowed: Boolean = BuildConfig.DEBUG,
   ): Boolean {
     return state is AuthSessionState.AuthenticatedStudent &&
-      canAccessStudentGraph(state, demoModeAllowed) &&
+      canAccessStudentGraph(state) &&
       state.profile.isRegistrationApproved
   }
 
   fun canAccessSuperAdminDestination(
     state: AuthSessionState,
-    demoModeAllowed: Boolean = BuildConfig.DEBUG,
   ): Boolean {
     return state is AuthSessionState.AuthenticatedAdmin &&
-      (demoModeAllowed || !WcuDemoDataProvider.hasDemoUidPrefix(state.profile.uid)) &&
-      (demoModeAllowed || !WcuDemoDataProvider.hasDemoUidPrefix(state.adminRecord.uid)) &&
       state.profile.isActive &&
       state.adminRecord.isActive &&
       state.adminRecord.isSuperAdmin &&
@@ -111,11 +105,8 @@ object RoleAccessGuard {
 
   fun canAccessDepartmentAdminDestination(
     state: AuthSessionState,
-    demoModeAllowed: Boolean = BuildConfig.DEBUG,
   ): Boolean {
     return state is AuthSessionState.AuthenticatedAdmin &&
-      (demoModeAllowed || !WcuDemoDataProvider.hasDemoUidPrefix(state.profile.uid)) &&
-      (demoModeAllowed || !WcuDemoDataProvider.hasDemoUidPrefix(state.adminRecord.uid)) &&
       state.profile.isActive &&
       state.adminRecord.isActive &&
       state.adminRecord.isDepartmentAdmin &&
@@ -126,25 +117,22 @@ object RoleAccessGuard {
 
   fun canAccessAdminGraph(
     state: AuthSessionState,
-    demoModeAllowed: Boolean = BuildConfig.DEBUG,
   ): Boolean {
-    return canAccessSuperAdminDestination(state, demoModeAllowed) ||
-      canAccessDepartmentAdminDestination(state, demoModeAllowed)
+    return canAccessSuperAdminDestination(state) ||
+      canAccessDepartmentAdminDestination(state)
   }
 
   fun canExportEvaluationReport(
     state: AuthSessionState,
-    demoModeAllowed: Boolean = BuildConfig.DEBUG,
   ): Boolean {
-    return canAccessSuperAdminDestination(state, demoModeAllowed) ||
-      canAccessDepartmentAdminDestination(state, demoModeAllowed)
+    return canAccessSuperAdminDestination(state) ||
+      canAccessDepartmentAdminDestination(state)
   }
 }
 
 class AuthViewModel(
   private val repository: UserProfileRepository,
   private val auth: FirebaseAuth = Firebase.auth,
-  private val demoModeEnabled: Boolean = BuildConfig.DEBUG,
 ) : ViewModel() {
 
   private val _sessionState = MutableStateFlow<AuthSessionState>(AuthSessionState.Loading)
@@ -159,25 +147,29 @@ class AuthViewModel(
   private val _clearCredentialSignal = MutableStateFlow(0L)
   val clearCredentialSignal: StateFlow<Long> = _clearCredentialSignal.asStateFlow()
 
+  private val _activeFaculties = MutableStateFlow<List<Faculty>>(emptyList())
+  val activeFaculties: StateFlow<List<Faculty>> = _activeFaculties.asStateFlow()
+
+  private val _activeDepartments = MutableStateFlow<List<Department>>(emptyList())
+  val activeDepartments: StateFlow<List<Department>> = _activeDepartments.asStateFlow()
+
+  private val _isLoadingFaculties = MutableStateFlow(false)
+  val isLoadingFaculties: StateFlow<Boolean> = _isLoadingFaculties.asStateFlow()
+
+  private val _isLoadingDepartments = MutableStateFlow(false)
+  val isLoadingDepartments: StateFlow<Boolean> = _isLoadingDepartments.asStateFlow()
+
+  private val _catalogError = MutableStateFlow<String?>(null)
+  val catalogError: StateFlow<String?> = _catalogError.asStateFlow()
+
+  private var requestedFacultyId: String = ""
   private var suppressAuthStateListener: Boolean = false
 
   private val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
     if (suppressAuthStateListener) return@AuthStateListener
     val currentUser = firebaseAuth.currentUser
     if (currentUser == null) {
-      val current = _sessionState.value
-      val isDemoSession =
-        demoModeEnabled &&
-          when (current) {
-            is AuthSessionState.AuthenticatedStudent ->
-              WcuDemoDataProvider.isDemoUid(current.profile.uid, demoModeEnabled)
-            is AuthSessionState.AuthenticatedAdmin ->
-              WcuDemoDataProvider.isDemoUid(current.profile.uid, demoModeEnabled)
-            else -> false
-          }
-      if (!isDemoSession) {
-        _sessionState.value = AuthSessionState.Unauthenticated
-      }
+      _sessionState.value = AuthSessionState.Unauthenticated
     } else {
       resolveAuthenticatedUserSession(currentUser, requestedRole = null)
     }
@@ -199,48 +191,67 @@ class AuthViewModel(
     _feedbackBanner.value = false to message
   }
 
-  fun loginAsDemoStudent() {
-    if (!demoModeEnabled) {
-      _feedbackBanner.value = true to "Demo accounts are disabled in production builds."
-      return
+  /**
+   * Loads active faculties from `/faculties` for the Student Registration dropdowns.
+   * Uses exact Firestore document IDs and never falls back to hardcoded faculty lists.
+   */
+  fun loadRegistrationFaculties() {
+    viewModelScope.launch {
+      _isLoadingFaculties.value = true
+      _catalogError.value = null
+      repository
+        .loadActiveFaculties()
+        .onSuccess { faculties ->
+          _activeFaculties.value = faculties
+          _isLoadingFaculties.value = false
+          if (faculties.isEmpty()) {
+            requestedFacultyId = ""
+            _activeDepartments.value = emptyList()
+          }
+        }
+        .onFailure { error ->
+          _activeFaculties.value = emptyList()
+          _activeDepartments.value = emptyList()
+          _isLoadingFaculties.value = false
+          _catalogError.value =
+            error.localizedMessage ?: "Unable to load active faculties from Cloud Firestore."
+        }
     }
-    _feedbackBanner.value =
-      false to "Signed in as Demo Student (Software Engineering • WCU/1420/16)."
-    _sessionState.value =
-      AuthSessionState.AuthenticatedStudent(
-        profile = WcuDemoDataProvider.demoStudentProfile,
-        emailVerified = true,
-      )
   }
 
-  fun loginAsDemoDepartmentAdmin() {
-    if (!demoModeEnabled) {
-      _feedbackBanner.value = true to "Demo administrator accounts are disabled in production builds."
+  /**
+   * Loads active departments belonging to [facultyId] from `/departments`.
+   * Guards against stale responses when the student switches faculties quickly.
+   */
+  fun loadRegistrationDepartments(facultyId: String) {
+    val cleanFacultyId = facultyId.trim()
+    requestedFacultyId = cleanFacultyId
+    if (cleanFacultyId.isBlank()) {
+      _activeDepartments.value = emptyList()
+      _isLoadingDepartments.value = false
       return
     }
-    _feedbackBanner.value =
-      false to "Signed in as Demo Department Admin (Software Engineering • dep_se)."
-    _sessionState.value =
-      AuthSessionState.AuthenticatedAdmin(
-        profile = WcuDemoDataProvider.demoDepartmentAdminProfile,
-        emailVerified = true,
-        adminRecord = WcuDemoDataProvider.demoDepartmentAdminRecord,
-      )
-  }
-
-  fun loginAsDemoSuperAdmin() {
-    if (!demoModeEnabled) {
-      _feedbackBanner.value = true to "Demo administrator accounts are disabled in production builds."
-      return
+    viewModelScope.launch {
+      _isLoadingDepartments.value = true
+      _activeDepartments.value = emptyList()
+      _catalogError.value = null
+      repository
+        .loadActiveDepartmentsForFaculty(cleanFacultyId)
+        .onSuccess { departments ->
+          if (requestedFacultyId == cleanFacultyId) {
+            _activeDepartments.value = departments
+            _isLoadingDepartments.value = false
+          }
+        }
+        .onFailure { error ->
+          if (requestedFacultyId == cleanFacultyId) {
+            _activeDepartments.value = emptyList()
+            _isLoadingDepartments.value = false
+            _catalogError.value =
+              error.localizedMessage ?: "Unable to load active departments for the selected faculty."
+          }
+        }
     }
-    _feedbackBanner.value =
-      false to "Signed in as Demo Super Admin (Development Mode Only)."
-    _sessionState.value =
-      AuthSessionState.AuthenticatedAdmin(
-        profile = WcuDemoDataProvider.demoSuperAdminProfile,
-        emailVerified = true,
-        adminRecord = WcuDemoDataProvider.demoSuperAdminRecord,
-      )
   }
 
   fun signOutCurrentSession() {
@@ -459,6 +470,8 @@ class AuthViewModel(
     val trimmedName = fullName.trim()
     val trimmedEmail = email.trim().lowercase()
     val normalizedStudentId = studentId.trim().uppercase()
+    val trimmedFacultyId = facultyId.trim()
+    val trimmedDepartmentId = departmentId.trim()
     val trimmedAcademicYear = academicYear.trim()
     val trimmedSemester = semester.trim()
 
@@ -485,8 +498,9 @@ class AuthViewModel(
           true to "Student ID must follow official WCU format (e.g., WCU/1420/16)."
         return
       }
-      facultyId.isBlank() || departmentId.isBlank() -> {
-        _feedbackBanner.value = true to "Please select both your Faculty and Department."
+      trimmedFacultyId.isBlank() || trimmedDepartmentId.isBlank() -> {
+        _feedbackBanner.value =
+          true to "Please select an active Faculty and Department before registering."
         return
       }
       trimmedAcademicYear.length < 4 -> {
@@ -504,6 +518,13 @@ class AuthViewModel(
       _feedbackBanner.value = null
       suppressAuthStateListener = true
       try {
+        // Validate exact faculty/department Firestore relationship BEFORE creating an Auth account.
+        val (verifiedFacultyId, verifiedDepartmentId) =
+          repository.validateFacultyAndDepartment(
+            facultyId = trimmedFacultyId,
+            departmentId = trimmedDepartmentId,
+          )
+
         val authResult = auth.createUserWithEmailAndPassword(trimmedEmail, password).await()
         val createdUser =
           authResult.user
@@ -514,8 +535,8 @@ class AuthViewModel(
             fullName = trimmedName,
             email = trimmedEmail,
             studentId = normalizedStudentId,
-            facultyId = facultyId,
-            departmentId = departmentId,
+            facultyId = verifiedFacultyId,
+            departmentId = verifiedDepartmentId,
             yearOfStudy = yearOfStudy,
             academicYear = trimmedAcademicYear,
             semester = trimmedSemester,
@@ -800,16 +821,23 @@ class AuthViewModel(
 
   private fun formatAdminEmailAuthError(error: Exception): String {
     val authException = error as? FirebaseAuthException
-    return when (authException?.errorCode) {
-      "ERROR_OPERATION_NOT_ALLOWED" ->
+    val message = error.localizedMessage.orEmpty()
+    val isInvalidCredential =
+      authException?.errorCode in setOf(
+        "ERROR_INVALID_CREDENTIAL",
+        "ERROR_WRONG_PASSWORD",
+        "ERROR_USER_NOT_FOUND",
+      ) || message.contains("incorrect, malformed or has expired", ignoreCase = true)
+    return when {
+      authException?.errorCode == "ERROR_OPERATION_NOT_ALLOWED" ->
         "Email/Password sign-in is disabled in Firebase Console. Enable Authentication → Sign-in method → Email/Password."
-      "ERROR_INVALID_CREDENTIAL", "ERROR_WRONG_PASSWORD", "ERROR_USER_NOT_FOUND" ->
-        "Incorrect administrator email or password. Please verify your credentials and try again."
-      "ERROR_INVALID_EMAIL" ->
+      isInvalidCredential ->
+        "Incorrect administrator email or password, or no password has been set for this account yet. Double-check your email and password or tap Forgot Password to reset it."
+      authException?.errorCode == "ERROR_INVALID_EMAIL" ->
         "The email address format is invalid. Please enter a valid administrator email."
-      "ERROR_USER_DISABLED" ->
+      authException?.errorCode == "ERROR_USER_DISABLED" ->
         "This Firebase administrator account has been disabled."
-      "ERROR_TOO_MANY_REQUESTS" ->
+      authException?.errorCode == "ERROR_TOO_MANY_REQUESTS" ->
         "Too many failed sign-in attempts. Please wait a few minutes or reset your password."
       else -> error.localizedMessage ?: "Administrator authentication failed. Please try again."
     }
@@ -817,14 +845,27 @@ class AuthViewModel(
 
   private fun formatEmailAuthError(error: Exception, fallback: String): String {
     val authException = error as? FirebaseAuthException
-    return when (authException?.errorCode) {
-      "ERROR_OPERATION_NOT_ALLOWED" ->
+    val message = error.localizedMessage.orEmpty()
+    val isInvalidCredential =
+      authException?.errorCode in setOf(
+        "ERROR_INVALID_CREDENTIAL",
+        "ERROR_WRONG_PASSWORD",
+        "ERROR_USER_NOT_FOUND",
+      ) || message.contains("incorrect, malformed or has expired", ignoreCase = true)
+    return when {
+      authException?.errorCode == "ERROR_OPERATION_NOT_ALLOWED" ->
         "Email/Password sign-in is disabled in Firebase Console. Enable Authentication → Sign-in method → Email/Password for project gen-lang-client-0559010770."
-      "ERROR_EMAIL_ALREADY_IN_USE" ->
+      authException?.errorCode == "ERROR_EMAIL_ALREADY_IN_USE" ->
         "This email address is already registered. Please sign in or reset your password."
-      "ERROR_INVALID_CREDENTIAL", "ERROR_WRONG_PASSWORD", "ERROR_USER_NOT_FOUND" ->
-        "Incorrect email or password. Please check your credentials and try again."
-      "ERROR_WEAK_PASSWORD" ->
+      isInvalidCredential ->
+        "Incorrect email or password, or no account exists with this email. Double-check your credentials, create a new student account, or tap Forgot Password."
+      authException?.errorCode == "ERROR_INVALID_EMAIL" ->
+        "The email address format is invalid. Please enter a valid email address."
+      authException?.errorCode == "ERROR_USER_DISABLED" ->
+        "This Firebase account has been disabled. Please contact an administrator."
+      authException?.errorCode == "ERROR_TOO_MANY_REQUESTS" ->
+        "Too many failed sign-in attempts. Please wait a few minutes or reset your password."
+      authException?.errorCode == "ERROR_WEAK_PASSWORD" ->
         "Password is too weak. Please choose a stronger password (at least 6 characters)."
       else -> error.localizedMessage ?: fallback
     }
@@ -857,8 +898,8 @@ class AuthViewModel(
           fullName = fullName,
           email = email,
           studentId = studentId,
-          facultyId = facultyId,
-          departmentId = departmentId,
+          facultyId = facultyId.trim(),
+          departmentId = departmentId.trim(),
           yearOfStudy = yearOfStudy,
           academicYear = academicYear,
           semester = semester,

@@ -11,6 +11,10 @@ import com.example.data.model.TeacherEvaluation
 import com.example.data.model.UserProfile
 import com.example.data.model.CourseAssignmentOptions
 import com.example.data.model.WcuAcademicCatalogFallback
+import com.example.data.model.toCourseWithDocId
+import com.example.data.model.toDepartmentWithDocId
+import com.example.data.model.toFacultyWithDocId
+import com.example.data.model.toTeacherWithDocId
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
@@ -76,8 +80,8 @@ class AcademicDirectoryRepository(
             .limit(limitCount)
             .get()
             .await()
-        snapshot
-          .toObjects(Faculty::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        snapshot.documents
+          .mapNotNull { it.toFacultyWithDocId() }
           .filter { it.isActive && it.id.isNotBlank() }
           .sortedBy { it.name }
       } catch (e: CancellationException) {
@@ -100,12 +104,13 @@ class AcademicDirectoryRepository(
       var query: Query =
         db.collection(COLLECTION_DEPARTMENTS)
           .whereEqualTo("isActive", true)
-      if (!facultyId.isNullOrBlank()) {
-        query = query.whereEqualTo("facultyId", facultyId)
+      val cleanFacultyId = facultyId?.trim().orEmpty()
+      if (cleanFacultyId.isNotBlank()) {
+        query = query.whereEqualTo("facultyId", cleanFacultyId)
       }
       val snapshot = query.limit(limitCount).get().await()
-      snapshot
-        .toObjects(Department::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      snapshot.documents
+        .mapNotNull { it.toDepartmentWithDocId() }
         .filter { it.isActive && it.id.isNotBlank() }
         .sortedBy { it.name }
     } catch (e: CancellationException) {
@@ -129,15 +134,17 @@ class AcademicDirectoryRepository(
       var query: Query =
         db.collection(COLLECTION_TEACHERS)
           .whereEqualTo("isActive", true)
-      if (!facultyId.isNullOrBlank()) {
-        query = query.whereEqualTo("facultyId", facultyId)
+      val cleanFacultyId = facultyId?.trim().orEmpty()
+      val cleanDepartmentId = departmentId?.trim().orEmpty()
+      if (cleanFacultyId.isNotBlank()) {
+        query = query.whereEqualTo("facultyId", cleanFacultyId)
       }
-      if (!departmentId.isNullOrBlank()) {
-        query = query.whereEqualTo("departmentId", departmentId)
+      if (cleanDepartmentId.isNotBlank()) {
+        query = query.whereEqualTo("departmentId", cleanDepartmentId)
       }
       val snapshot = query.limit(limitCount).get().await()
-      snapshot
-        .toObjects(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      snapshot.documents
+        .mapNotNull { it.toTeacherWithDocId() }
         .filter { it.isActive && it.id.isNotBlank() }
         .sortedBy { it.fullName }
     } catch (e: CancellationException) {
@@ -165,24 +172,29 @@ class AcademicDirectoryRepository(
       var query: Query =
         db.collection(COLLECTION_COURSES)
           .whereEqualTo("isActive", true)
-      if (!departmentId.isNullOrBlank()) {
-        query = query.whereEqualTo("departmentId", departmentId)
+      val cleanDepartmentId = departmentId?.trim().orEmpty()
+      val cleanTeacherId = teacherId?.trim().orEmpty()
+      val cleanSemesterId = semesterId?.trim().orEmpty()
+      if (cleanDepartmentId.isNotBlank()) {
+        query = query.whereEqualTo("departmentId", cleanDepartmentId)
       }
-      if (!teacherId.isNullOrBlank()) {
-        query = query.whereEqualTo("teacherId", teacherId)
+      if (cleanTeacherId.isNotBlank()) {
+        query = query.whereEqualTo("teacherId", cleanTeacherId)
       }
-      if (!semesterId.isNullOrBlank()) {
-        query = query.whereEqualTo("semesterId", semesterId)
+      if (cleanSemesterId.isNotBlank()) {
+        query = query.whereEqualTo("semesterId", cleanSemesterId)
       }
       if (yearOfStudy != null && yearOfStudy in 1..6) {
         query = query.whereEqualTo("yearOfStudy", yearOfStudy)
       }
       if (!semester.isNullOrBlank()) {
-        query = query.whereEqualTo("semester", CourseAssignmentOptions.normalizeSemesterLabel(semester))
+        val semesterVariants = CourseAssignmentOptions.semesterQueryVariants(semester)
+        if (semesterVariants.isEmpty()) return@runCatching emptyList()
+        query = query.whereIn("semester", semesterVariants)
       }
       val snapshot = query.limit(limitCount).get().await()
-      snapshot
-        .toObjects(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      snapshot.documents
+        .mapNotNull { it.toCourseWithDocId() }
         .filter { it.isActive && it.id.isNotBlank() }
         .sortedBy { it.courseCode }
     } catch (e: CancellationException) {
@@ -215,8 +227,7 @@ class AcademicDirectoryRepository(
       try {
         val snap = teacherDocRef.get().await()
         if (!snap.exists()) return@runCatching null
-        snap
-          .toObject(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        snap.toTeacherWithDocId()
           ?.takeIf { it.isActive }
           ?: return@runCatching null
       } catch (e: CancellationException) {
@@ -229,10 +240,11 @@ class AcademicDirectoryRepository(
     val faculty = fetchFacultySafely(teacher.facultyId)
     val department = fetchDepartmentSafely(teacher.departmentId)
     val activeSemester = fetchActiveSemesterSafely()
+    val cleanStudentDeptId = studentProfile.departmentId.trim()
     val normalizedSemester = CourseAssignmentOptions.normalizeSemesterLabel(studentProfile.semester)
     val assignedCourses =
       loadActiveCourses(
-        departmentId = studentProfile.departmentId,
+        departmentId = cleanStudentDeptId,
         teacherId = teacher.id,
         yearOfStudy = studentProfile.yearOfStudy,
         semester = normalizedSemester,
@@ -254,7 +266,7 @@ class AcademicDirectoryRepository(
         TeacherCourseAssignmentItem(
           course = course,
           semesterName = semesterLabel,
-          isStudentDepartmentMatch = course.departmentId == studentProfile.departmentId,
+          isStudentDepartmentMatch = course.departmentId.trim() == cleanStudentDeptId,
           isAlreadyEvaluated = evaluatedKeys.contains(compositeKey),
         )
       }
@@ -297,13 +309,18 @@ class AcademicDirectoryRepository(
     val teachers = loadActiveTeachers(limitCount = limitCount).getOrThrow()
     val courses =
       if (resolvedProfile != null && resolvedProfile.role == UserProfile.ROLE_STUDENT) {
-        val normalizedSemester = CourseAssignmentOptions.normalizeSemesterLabel(resolvedProfile.semester)
-        loadActiveCourses(
-          departmentId = resolvedProfile.departmentId,
-          yearOfStudy = resolvedProfile.yearOfStudy,
-          semester = normalizedSemester,
-          limitCount = limitCount,
-        ).getOrThrow()
+        val cleanDeptId = resolvedProfile.departmentId.trim()
+        val semesterVariants = CourseAssignmentOptions.semesterQueryVariants(resolvedProfile.semester)
+        if (cleanDeptId.isBlank() || resolvedProfile.yearOfStudy !in 1..6 || semesterVariants.isEmpty()) {
+          emptyList()
+        } else {
+          loadActiveCourses(
+            departmentId = cleanDeptId,
+            yearOfStudy = resolvedProfile.yearOfStudy,
+            semester = resolvedProfile.semester,
+            limitCount = limitCount,
+          ).getOrThrow()
+        }
       } else {
         loadActiveCourses(limitCount = limitCount).getOrThrow()
       }
@@ -378,9 +395,7 @@ class AcademicDirectoryRepository(
     return try {
       val snap = docRef.get().await()
       if (!snap.exists()) return null
-      snap
-        .toObject(Faculty::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-        ?.takeIf { it.isActive }
+      snap.toFacultyWithDocId()?.takeIf { it.isActive }
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -395,9 +410,7 @@ class AcademicDirectoryRepository(
     return try {
       val snap = docRef.get().await()
       if (!snap.exists()) return null
-      snap
-        .toObject(Department::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-        ?.takeIf { it.isActive }
+      snap.toDepartmentWithDocId()?.takeIf { it.isActive }
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {

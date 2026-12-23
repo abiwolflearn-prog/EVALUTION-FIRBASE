@@ -21,6 +21,10 @@ import com.example.data.model.TeacherEvaluationReportRow
 import com.example.data.model.UserProfile
 import com.example.data.model.WcuAcademicCatalogFallback
 import com.example.data.model.WcuEvaluationRubricCategories
+import com.example.data.model.toCourseWithDocId
+import com.example.data.model.toDepartmentWithDocId
+import com.example.data.model.toFacultyWithDocId
+import com.example.data.model.toTeacherWithDocId
 import com.example.data.remote.BackendFunctionUnavailableException
 import com.example.data.remote.DepartmentAdminProvisioningGateway
 import com.example.data.remote.DepartmentAdminProvisioningResult
@@ -920,36 +924,57 @@ class AdminManagementRepository(
   ): Result<Teacher> = runCatching {
     requireUserId()
     val cleanId = teacherId.trim()
+    val cleanFullName = fullName.trim()
+    val cleanEmail = email.trim()
+    val cleanFacultyId = facultyId.trim()
+    val cleanDepartmentId = departmentId.trim()
+    val cleanSpecialization = specialization.trim()
+
+    require(cleanId.length in 1..80 && cleanId.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
+      "Teacher ID must be 1..80 characters using only letters, numbers, '_' or '-'."
+    }
+    require(cleanFullName.length in 2..120) {
+      "Teacher full name must be between 2 and 120 characters."
+    }
+    require(cleanEmail.length in 5..160 && cleanEmail.contains("@")) {
+      "Please enter a valid teacher email address."
+    }
+    require(cleanFacultyId.isNotBlank()) { "Faculty ID is required." }
+    require(cleanDepartmentId.isNotBlank()) { "Department ID is required." }
+    require(cleanSpecialization.length in 2..160) {
+      "Specialization must be between 2 and 160 characters."
+    }
+
     val docRef = db.collection(COLLECTION_TEACHERS).document(cleanId)
     val payload =
       mapOf(
         "id" to cleanId,
-        "fullName" to fullName.trim(),
-        "email" to email.trim(),
+        "fullName" to cleanFullName,
+        "email" to cleanEmail,
         "profileImage" to "",
-        "facultyId" to facultyId.trim(),
-        "departmentId" to departmentId.trim(),
-        "specialization" to specialization.trim(),
+        "facultyId" to cleanFacultyId,
+        "departmentId" to cleanDepartmentId,
+        "specialization" to cleanSpecialization,
         "isActive" to isActive,
       )
     try {
       docRef.set(payload).await()
       recordAuditLog(
         actorRole = actorRole,
-        assignedDepartmentId = actorAssignedDepartmentId,
+        assignedDepartmentId = actorAssignedDepartmentId.trim(),
         action = "UPSERT_TEACHER",
         targetCollection = COLLECTION_TEACHERS,
         targetDocumentId = cleanId,
-        details = "Saved teacher ${fullName.trim()} ($cleanId) in $departmentId",
+        details = "Saved teacher $cleanFullName ($cleanId) in $cleanDepartmentId",
       )
       Teacher(
         id = cleanId,
-        fullName = fullName.trim(),
-        email = email.trim(),
+        fullName = cleanFullName,
+        email = cleanEmail,
         profileImage = "",
-        facultyId = facultyId.trim(),
-        departmentId = departmentId.trim(),
-        specialization = specialization.trim(),
+        facultyId = cleanFacultyId,
+        departmentId = cleanDepartmentId,
+        specialization = cleanSpecialization,
         isActive = isActive,
       )
     } catch (e: CancellationException) {
@@ -1018,9 +1043,10 @@ class AdminManagementRepository(
           "Access denied: Only an active Department Admin can manage department course assignments."
         )
       }
-      val assignedDeptId = adminRecord.departmentId.orEmpty()
+      val assignedDeptId = adminRecord.departmentId.orEmpty().trim()
+      val cleanActorDeptId = actorAssignedDepartmentId.trim()
       if (cleanDeptId != assignedDeptId ||
-        (actorAssignedDepartmentId.isNotBlank() && actorAssignedDepartmentId != assignedDeptId)
+        (cleanActorDeptId.isNotBlank() && cleanActorDeptId != assignedDeptId)
       ) {
         throw SecurityException(
           "Access denied: Department Admin ($assignedDeptId) cannot manage courses for department '$cleanDeptId'."
@@ -1035,26 +1061,37 @@ class AdminManagementRepository(
 
       // Verify existing course (if editing) belongs to this Department Admin's department
       val existingCourseSnap = db.collection(COLLECTION_COURSES).document(cleanId).get().await()
-      if (existingCourseSnap.exists()) {
-        val existingDeptId = existingCourseSnap.getString("departmentId").orEmpty()
-        if (existingDeptId != assignedDeptId) {
-          throw SecurityException(
-            "Access denied: Cannot modify course '$cleanId' belonging to department '$existingDeptId'."
-          )
+      val existingTeacherId =
+        if (existingCourseSnap.exists()) {
+          val existingDeptId = existingCourseSnap.getString("departmentId").orEmpty().trim()
+          if (existingDeptId != assignedDeptId) {
+            throw SecurityException(
+              "Access denied: Cannot modify course '$cleanId' belonging to department '$existingDeptId'."
+            )
+          }
+          existingCourseSnap.getString("teacherId").orEmpty().trim()
+        } else {
+          ""
         }
-      }
 
-      // Verify assigned teacher exists and belongs to this Department Admin's department
+      // Verify assigned teacher exists, belongs to this Department Admin's department,
+      // and is active when creating a new course or reassigning to a different teacher.
       val teacherSnap = db.collection(COLLECTION_TEACHERS).document(cleanTeacherId).get().await()
       if (!teacherSnap.exists()) {
         throw IllegalArgumentException(
           "Selected teacher '$cleanTeacherId' does not exist in Firestore."
         )
       }
-      val teacherDeptId = teacherSnap.getString("departmentId").orEmpty()
+      val teacherDeptId = teacherSnap.getString("departmentId").orEmpty().trim()
       if (teacherDeptId != assignedDeptId) {
         throw SecurityException(
           "Access denied: Teacher '$cleanTeacherId' belongs to department '$teacherDeptId', not '$assignedDeptId'."
+        )
+      }
+      val isKeepingExistingTeacher = existingCourseSnap.exists() && existingTeacherId == cleanTeacherId
+      if (!isKeepingExistingTeacher && teacherSnap.getBoolean("isActive") != true) {
+        throw IllegalArgumentException(
+          "Selected teacher '$cleanTeacherId' is inactive and cannot be assigned to a course."
         )
       }
     } else {
@@ -1147,8 +1184,8 @@ class AdminManagementRepository(
         "Access denied: Only an active Department Admin can update course assignment status."
       )
     }
-    val assignedDeptId = trustedAdmin.departmentId.orEmpty()
-    if (adminRecord.departmentId.orEmpty() != assignedDeptId) {
+    val assignedDeptId = trustedAdmin.departmentId.orEmpty().trim()
+    if (adminRecord.departmentId.orEmpty().trim() != assignedDeptId) {
       throw SecurityException(
         "Access denied: Department mismatch for course assignment status update."
       )
@@ -1168,7 +1205,7 @@ class AdminManagementRepository(
       throw IllegalArgumentException("Course assignment '$cleanCourseId' was not found.")
     }
     val existing =
-      snap.toObject(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      snap.toCourseWithDocId()
         ?: throw IllegalStateException("Unable to read course assignment '$cleanCourseId'.")
     if (existing.departmentId != assignedDeptId) {
       throw SecurityException(
@@ -1364,10 +1401,8 @@ class AdminManagementRepository(
     val docRef = db.collection(COLLECTION_FACULTIES).document(cleanId)
     val existing =
       try {
-        docRef.get().await().toObject(
-          Faculty::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        ) ?: throw IllegalStateException("Faculty record '$cleanId' not found.")
+        docRef.get().await().toFacultyWithDocId()
+          ?: throw IllegalStateException("Faculty record '$cleanId' not found.")
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -1454,10 +1489,8 @@ class AdminManagementRepository(
     val docRef = db.collection(COLLECTION_DEPARTMENTS).document(cleanId)
     val existing =
       try {
-        docRef.get().await().toObject(
-          Department::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        ) ?: throw IllegalStateException("Department record '$cleanId' not found.")
+        docRef.get().await().toDepartmentWithDocId()
+          ?: throw IllegalStateException("Department record '$cleanId' not found.")
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -1763,10 +1796,8 @@ class AdminManagementRepository(
     val docRef = db.collection(COLLECTION_TEACHERS).document(cleanTeacherId)
     val existing =
       try {
-        docRef.get().await().toObject(
-          Teacher::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        ) ?: throw IllegalStateException("Teacher record '$cleanTeacherId' not found.")
+        docRef.get().await().toTeacherWithDocId()
+          ?: throw IllegalStateException("Teacher record '$cleanTeacherId' not found.")
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -1921,10 +1952,8 @@ class AdminManagementRepository(
     val docRef = db.collection(COLLECTION_COURSES).document(cleanCourseId)
     val existing =
       try {
-        docRef.get().await().toObject(
-          Course::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        ) ?: throw IllegalStateException("Course record '$cleanCourseId' not found.")
+        docRef.get().await().toCourseWithDocId()
+          ?: throw IllegalStateException("Course record '$cleanCourseId' not found.")
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -2043,28 +2072,32 @@ class AdminManagementRepository(
       db.collection(COLLECTION_FACULTIES)
         .get()
         .await()
-        .toObjects(Faculty::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        .documents
+        .mapNotNull { it.toFacultyWithDocId() }
         .sortedBy { it.name }
 
     val departments =
       db.collection(COLLECTION_DEPARTMENTS)
         .get()
         .await()
-        .toObjects(Department::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        .documents
+        .mapNotNull { it.toDepartmentWithDocId() }
         .sortedBy { it.name }
 
     val teachers =
       db.collection(COLLECTION_TEACHERS)
         .get()
         .await()
-        .toObjects(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        .documents
+        .mapNotNull { it.toTeacherWithDocId() }
         .sortedBy { it.fullName }
 
     val courses =
       db.collection(COLLECTION_COURSES)
         .get()
         .await()
-        .toObjects(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        .documents
+        .mapNotNull { it.toCourseWithDocId() }
         .sortedBy { it.courseCode }
 
     val allUsers =
@@ -2225,14 +2258,14 @@ class AdminManagementRepository(
         .document(facId)
         .get()
         .await()
-        .toObject(Faculty::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        .toFacultyWithDocId()
 
     val department =
       db.collection(COLLECTION_DEPARTMENTS)
         .document(deptId)
         .get()
         .await()
-        .toObject(Department::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        .toDepartmentWithDocId()
 
     // Department-scoped query for students (satisfies /users list rule)
     val departmentStudents =
@@ -2258,7 +2291,8 @@ class AdminManagementRepository(
           .whereEqualTo("departmentId", deptId)
           .get()
           .await()
-          .toObjects(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .documents
+          .mapNotNull { it.toTeacherWithDocId() }
           .sortedBy { it.fullName }
       } catch (e: CancellationException) {
         throw e
@@ -2274,7 +2308,8 @@ class AdminManagementRepository(
           .whereEqualTo("departmentId", deptId)
           .get()
           .await()
-          .toObjects(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .documents
+          .mapNotNull { it.toCourseWithDocId() }
           .sortedBy { it.courseCode }
       } catch (e: CancellationException) {
         throw e
@@ -2488,13 +2523,13 @@ class AdminManagementRepository(
           .document(assignedFacId)
           .get()
           .await()
-          .toObject(Faculty::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .toFacultyWithDocId()
       val department =
         db.collection(COLLECTION_DEPARTMENTS)
           .document(assignedDeptId)
           .get()
           .await()
-          .toObject(Department::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .toDepartmentWithDocId()
       val semesters =
         db.collection(COLLECTION_SEMESTERS)
           .get()
@@ -2505,13 +2540,15 @@ class AdminManagementRepository(
           .whereEqualTo("departmentId", assignedDeptId)
           .get()
           .await()
-          .toObjects(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .documents
+          .mapNotNull { it.toTeacherWithDocId() }
       val deptCourses =
         db.collection(COLLECTION_COURSES)
           .whereEqualTo("departmentId", assignedDeptId)
           .get()
           .await()
-          .toObjects(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .documents
+          .mapNotNull { it.toCourseWithDocId() }
       val deptEvaluations =
         db.collection(COLLECTION_EVALUATIONS)
           .whereEqualTo("departmentId", assignedDeptId)
@@ -2559,12 +2596,14 @@ class AdminManagementRepository(
         db.collection(COLLECTION_FACULTIES)
           .get()
           .await()
-          .toObjects(Faculty::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .documents
+          .mapNotNull { it.toFacultyWithDocId() }
       val departments =
         db.collection(COLLECTION_DEPARTMENTS)
           .get()
           .await()
-          .toObjects(Department::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .documents
+          .mapNotNull { it.toDepartmentWithDocId() }
       val semesters =
         db.collection(COLLECTION_SEMESTERS)
           .get()
@@ -2574,12 +2613,14 @@ class AdminManagementRepository(
         db.collection(COLLECTION_TEACHERS)
           .get()
           .await()
-          .toObjects(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .documents
+          .mapNotNull { it.toTeacherWithDocId() }
       val courses =
         db.collection(COLLECTION_COURSES)
           .get()
           .await()
-          .toObjects(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          .documents
+          .mapNotNull { it.toCourseWithDocId() }
       val students =
         db.collection(COLLECTION_USERS)
           .get()

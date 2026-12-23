@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.example.data.model.Course
 import com.example.data.model.Department
@@ -14,6 +15,10 @@ import com.example.data.model.TeacherEvaluation
 import com.example.data.model.UserProfile
 import com.example.data.model.CourseAssignmentOptions
 import com.example.data.model.WcuAcademicCatalogFallback
+import com.example.data.model.toCourseWithDocId
+import com.example.data.model.toDepartmentWithDocId
+import com.example.data.model.toFacultyWithDocId
+import com.example.data.model.toTeacherWithDocId
 import com.example.data.remote.OperationType
 import com.example.data.remote.handleFirestoreError
 import com.google.firebase.Firebase
@@ -34,6 +39,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.tasks.await
 
 class StudentDashboardRepository(
@@ -79,8 +85,10 @@ class StudentDashboardRepository(
         throw e
       }
 
-    val faculty = fetchFacultyOrNull(profile.facultyId)
-    val department = fetchDepartmentOrNull(profile.departmentId)
+    val cleanFacultyId = profile.facultyId.trim()
+    val cleanDepartmentId = profile.departmentId.trim()
+    val faculty = fetchFacultyOrNull(cleanFacultyId)
+    val department = fetchDepartmentOrNull(cleanDepartmentId)
     val activeSemester = fetchActiveSemesterOrNull()
 
     // While PENDING or REJECTED (or email not verified), students can view their profile and instructions
@@ -99,14 +107,14 @@ class StudentDashboardRepository(
       )
     }
 
-    val departmentTeachers = fetchActiveTeachersForDepartment(profile.departmentId)
+    val departmentTeachers = fetchActiveTeachersForDepartment(cleanDepartmentId)
     val departmentCourses = fetchActiveCoursesForStudent(profile)
     val studentEvaluations = fetchStudentEvaluations(profile.uid)
 
     // Also resolve any teachers assigned to courses or evaluated by the student if they belong to cross-cutting faculties
     val teacherById = departmentTeachers.associateBy { it.id }.toMutableMap()
     val missingTeacherIds =
-      (departmentCourses.map { it.teacherId } + studentEvaluations.map { it.teacherId })
+      (departmentCourses.map { it.teacherId.trim() } + studentEvaluations.map { it.teacherId.trim() })
         .filter { it.isNotBlank() && !teacherById.containsKey(it) }
         .distinct()
 
@@ -167,10 +175,19 @@ class StudentDashboardRepository(
     emitAll(
       userFlow
         .flatMapLatest { liveProfile ->
-          val faculty = fetchFacultyOrNull(liveProfile.facultyId)
-          val department = fetchDepartmentOrNull(liveProfile.departmentId)
+          val cleanFacultyId = liveProfile.facultyId.trim()
+          val cleanDepartmentId = liveProfile.departmentId.trim()
+          val faculty = fetchFacultyOrNull(cleanFacultyId)
+          val department = fetchDepartmentOrNull(cleanDepartmentId)
+          val semesterVariants = CourseAssignmentOptions.semesterQueryVariants(liveProfile.semester)
 
-          if (!liveProfile.isRegistrationApproved || auth.currentUser?.isEmailVerified != true) {
+          if (
+            !liveProfile.isRegistrationApproved ||
+              auth.currentUser?.isEmailVerified != true ||
+              cleanDepartmentId.isBlank() ||
+              liveProfile.yearOfStudy !in 1..6 ||
+              semesterVariants.isEmpty()
+          ) {
             flowOf(
               buildDashboardSummary(
                 profile = liveProfile,
@@ -187,33 +204,26 @@ class StudentDashboardRepository(
           } else {
             val teachersQuery =
               db.collection(COLLECTION_TEACHERS)
-                .whereEqualTo("departmentId", liveProfile.departmentId)
+                .whereEqualTo("departmentId", cleanDepartmentId)
                 .whereEqualTo("isActive", true)
-            val normalizedSemester = CourseAssignmentOptions.normalizeSemesterLabel(liveProfile.semester)
             val coursesQuery =
               db.collection(COLLECTION_COURSES)
-                .whereEqualTo("departmentId", liveProfile.departmentId)
+                .whereEqualTo("departmentId", cleanDepartmentId)
                 .whereEqualTo("isActive", true)
                 .whereEqualTo("yearOfStudy", liveProfile.yearOfStudy)
-                .whereEqualTo("semester", normalizedSemester)
+                .whereIn("semester", semesterVariants)
             val evaluationsQuery =
               db.collection(COLLECTION_EVALUATIONS)
                 .whereEqualTo("studentId", uid)
 
             val teachersFlow =
               teachersQuery.snapshots().map { snap ->
-                snap.toObjects(
-                  Teacher::class.java,
-                  DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-                )
+                snap.documents.mapNotNull { it.toTeacherWithDocId() }
               }
 
             val coursesFlow =
               coursesQuery.snapshots().map { snap ->
-                snap.toObjects(
-                  Course::class.java,
-                  DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-                )
+                snap.documents.mapNotNull { it.toCourseWithDocId() }
               }
 
             val evaluationsFlow =
@@ -228,8 +238,33 @@ class StudentDashboardRepository(
               liveTeachers,
               liveCourses,
               liveEvaluations ->
-              val teacherById = liveTeachers.associateBy { it.id }
-              val courseById = liveCourses.associateBy { it.id }
+              Triple(liveTeachers, liveCourses, liveEvaluations)
+            }.mapLatest { (liveTeachers, liveCourses, liveEvaluations) ->
+              val teacherById = liveTeachers.associateBy { it.id }.toMutableMap()
+              val missingTeacherIds =
+                (liveCourses.map { it.teacherId.trim() } + liveEvaluations.map { it.teacherId.trim() })
+                  .filter { it.isNotBlank() && !teacherById.containsKey(it) }
+                  .distinct()
+              for (teacherId in missingTeacherIds) {
+                fetchTeacherOrNull(teacherId)?.let { teacher ->
+                  if (teacher.isActive) {
+                    teacherById[teacher.id] = teacher
+                  }
+                }
+              }
+
+              val courseById = liveCourses.associateBy { it.id }.toMutableMap()
+              val missingCourseIds =
+                liveEvaluations
+                  .map { it.courseId.trim() }
+                  .filter { it.isNotBlank() && !courseById.containsKey(it) }
+                  .distinct()
+              for (courseId in missingCourseIds) {
+                fetchCourseOrNull(courseId)?.let { course ->
+                  courseById[course.id] = course
+                }
+              }
+
               buildDashboardSummary(
                 profile = liveProfile,
                 faculty = faculty,
@@ -265,8 +300,7 @@ class StudentDashboardRepository(
     return try {
       val snap = docRef.get().await()
       if (!snap.exists()) return null
-      val faculty =
-        snap.toObject(Faculty::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      val faculty = snap.toFacultyWithDocId()
       faculty?.takeIf { it.isActive }
     } catch (e: CancellationException) {
       throw e
@@ -282,8 +316,7 @@ class StudentDashboardRepository(
     return try {
       val snap = docRef.get().await()
       if (!snap.exists()) return null
-      val dept =
-        snap.toObject(Department::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      val dept = snap.toDepartmentWithDocId()
       dept?.takeIf { it.isActive }
     } catch (e: CancellationException) {
       throw e
@@ -342,16 +375,17 @@ class StudentDashboardRepository(
   }
 
   private suspend fun fetchActiveTeachersForDepartment(departmentId: String): List<Teacher> {
-    if (departmentId.isBlank()) return emptyList()
+    val cleanDepartmentId = departmentId.trim()
+    if (cleanDepartmentId.isBlank()) return emptyList()
     return try {
       val querySnapshot =
         db.collection(COLLECTION_TEACHERS)
-          .whereEqualTo("departmentId", departmentId)
+          .whereEqualTo("departmentId", cleanDepartmentId)
           .whereEqualTo("isActive", true)
           .get()
           .await()
-      querySnapshot
-        .toObjects(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      querySnapshot.documents
+        .mapNotNull { it.toTeacherWithDocId() }
         .sortedBy { it.fullName }
     } catch (e: CancellationException) {
       throw e
@@ -362,12 +396,13 @@ class StudentDashboardRepository(
   }
 
   private suspend fun fetchTeacherOrNull(teacherId: String): Teacher? {
-    if (teacherId.isBlank()) return null
-    val docRef = db.collection(COLLECTION_TEACHERS).document(teacherId)
+    val cleanTeacherId = teacherId.trim()
+    if (cleanTeacherId.isBlank()) return null
+    val docRef = db.collection(COLLECTION_TEACHERS).document(cleanTeacherId)
     return try {
       val snap = docRef.get().await()
       if (!snap.exists()) return null
-      snap.toObject(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      snap.toTeacherWithDocId()
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -377,23 +412,21 @@ class StudentDashboardRepository(
   }
 
   private suspend fun fetchActiveCoursesForStudent(profile: UserProfile): List<Course> {
-    if (profile.departmentId.isBlank() || profile.yearOfStudy !in 1..6) return emptyList()
-    val normalizedSemester = CourseAssignmentOptions.normalizeSemesterLabel(profile.semester)
-    if (normalizedSemester.isBlank()) return emptyList()
+    val cleanDepartmentId = profile.departmentId.trim()
+    if (cleanDepartmentId.isBlank() || profile.yearOfStudy !in 1..6) return emptyList()
+    val semesterVariants = CourseAssignmentOptions.semesterQueryVariants(profile.semester)
+    if (semesterVariants.isEmpty()) return emptyList()
     return try {
       val querySnapshot =
         db.collection(COLLECTION_COURSES)
-          .whereEqualTo("departmentId", profile.departmentId)
+          .whereEqualTo("departmentId", cleanDepartmentId)
           .whereEqualTo("isActive", true)
           .whereEqualTo("yearOfStudy", profile.yearOfStudy)
-          .whereEqualTo("semester", normalizedSemester)
+          .whereIn("semester", semesterVariants)
           .get()
           .await()
-      querySnapshot
-        .toObjects(
-          Course::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        )
+      querySnapshot.documents
+        .mapNotNull { it.toCourseWithDocId() }
         .filter { CourseAssignmentOptions.isEligibleForStudent(it, profile) }
         .sortedBy { it.courseCode }
     } catch (e: CancellationException) {
@@ -405,12 +438,13 @@ class StudentDashboardRepository(
   }
 
   private suspend fun fetchCourseOrNull(courseId: String): Course? {
-    if (courseId.isBlank()) return null
-    val docRef = db.collection(COLLECTION_COURSES).document(courseId)
+    val cleanCourseId = courseId.trim()
+    if (cleanCourseId.isBlank()) return null
+    val docRef = db.collection(COLLECTION_COURSES).document(cleanCourseId)
     return try {
       val snap = docRef.get().await()
       if (!snap.exists()) return null
-      snap.toObject(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      snap.toCourseWithDocId()
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -459,12 +493,20 @@ class StudentDashboardRepository(
     // whose assigned teacher is active.
     val eligibleCourses =
       departmentCourses.filter { course ->
-        CourseAssignmentOptions.isEligibleForStudent(course, profile) &&
-          allActiveTeachersMap.containsKey(course.teacherId)
+        val matchesStudent = CourseAssignmentOptions.isEligibleForStudent(course, profile)
+        if (!matchesStudent) return@filter false
+        val hasActiveTeacher = allActiveTeachersMap.containsKey(course.teacherId.trim())
+        if (!hasActiveTeacher) {
+          Log.w(
+            TAG,
+            "Hiding course '${course.courseCode}' (${course.id}): assigned teacherId='${course.teacherId}' was not found or is inactive.",
+          )
+        }
+        hasActiveTeacher
       }
 
     // Students see only teachers assigned to their eligible courses.
-    val eligibleTeacherIds = eligibleCourses.map { it.teacherId }.toSet()
+    val eligibleTeacherIds = eligibleCourses.map { it.teacherId.trim() }.toSet()
     val availableTeachers =
       allActiveTeachersMap.values
         .filter { it.id in eligibleTeacherIds }
@@ -564,7 +606,7 @@ class StudentDashboardRepository(
     return try {
       val snap = docRef.get().await()
       if (!snap.exists()) return null
-      snap.toObject(Teacher::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      snap.toTeacherWithDocId()
     } catch (e: CancellationException) {
       throw e
     } catch (e: FirebaseFirestoreException) {
@@ -581,7 +623,7 @@ class StudentDashboardRepository(
     return try {
       val snap = docRef.get().await()
       if (!snap.exists()) return null
-      snap.toObject(Course::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+      snap.toCourseWithDocId()
     } catch (e: CancellationException) {
       throw e
     } catch (e: FirebaseFirestoreException) {
@@ -672,9 +714,9 @@ class StudentDashboardRepository(
     if (!course.isActive) {
       throw IllegalStateException("Course '${course.courseCode}' is not currently active.")
     }
-    if (course.departmentId != profile.departmentId) {
+    if (course.departmentId.trim() != profile.departmentId.trim()) {
       throw SecurityException(
-        "Department mismatch: you can only evaluate courses assigned to your department (${profile.departmentId})."
+        "Department mismatch: you can only evaluate courses assigned to your department (${profile.departmentId.trim()})."
       )
     }
     if (!CourseAssignmentOptions.isEligibleForStudent(course, profile)) {
@@ -682,7 +724,7 @@ class StudentDashboardRepository(
         "Eligibility mismatch: course '${course.courseCode}' is assigned to ${CourseAssignmentOptions.formatYearLabel(course.yearOfStudy)} / ${CourseAssignmentOptions.resolveCourseSemesterLabel(course)}, which does not match your profile (${CourseAssignmentOptions.formatYearLabel(profile.yearOfStudy)} / ${CourseAssignmentOptions.normalizeSemesterLabel(profile.semester)})."
       )
     }
-    if (course.teacherId != cleanTeacherId) {
+    if (course.teacherId.trim() != cleanTeacherId) {
       throw IllegalArgumentException(
         "Instructor mismatch: teacher '$cleanTeacherId' is not assigned to course '${course.courseCode}'."
       )
@@ -783,6 +825,7 @@ class StudentDashboardRepository(
   }
 
   companion object {
+    private const val TAG = "StudentDashboard"
     const val COLLECTION_USERS = "users"
     const val COLLECTION_FACULTIES = "faculties"
     const val COLLECTION_DEPARTMENTS = "departments"

@@ -5,11 +5,9 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.BuildConfig
 import com.example.R
 import com.example.data.export.EvaluationReportExporter
 import com.example.data.model.AdminAccountRecord
-import com.example.data.model.AdminAuditLog
 import com.example.data.model.Course
 import com.example.data.model.Department
 import com.example.data.model.DepartmentAdminDashboardSummary
@@ -20,14 +18,12 @@ import com.example.data.model.GeneratedReportFile
 import com.example.data.model.SuperAdminDashboardSummary
 import com.example.data.model.Teacher
 import com.example.data.model.UserProfile
-import com.example.data.model.WcuDemoDataProvider
 import com.example.data.repository.AdminManagementRepository
 import com.example.data.repository.CourseDeleteOutcome
 import com.example.data.repository.StudentDeleteOutcome
 import com.example.data.repository.TeacherDeleteOutcome
 import com.google.firebase.firestore.FirebaseFirestore
 import java.io.File
-import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,7 +43,6 @@ sealed interface DepartmentAdminUiState {
 
 class AdminManagementViewModel(
   private val repository: AdminManagementRepository,
-  private val demoModeEnabled: Boolean = BuildConfig.DEBUG,
 ) : ViewModel() {
 
   private val _superAdminUiState =
@@ -71,15 +66,6 @@ class AdminManagementViewModel(
   private val _actionBanner = MutableStateFlow<Pair<Boolean, String>?>(null)
   val actionBanner: StateFlow<Pair<Boolean, String>?> = _actionBanner.asStateFlow()
 
-  // Interactive in-memory state when running in Demo Mode
-  private var demoAdmins = WcuDemoDataProvider.demoAdministrators
-  private var demoFaculties = WcuDemoDataProvider.demoFaculties
-  private var demoDepartments = WcuDemoDataProvider.demoDepartments
-  private var demoTeachers = WcuDemoDataProvider.demoTeachers
-  private var demoCourses = WcuDemoDataProvider.demoCourses
-  private var demoStudents = WcuDemoDataProvider.demoStudents
-  private var demoAuditLogs = WcuDemoDataProvider.demoAuditLogs
-
   fun clearActionBanner() {
     _actionBanner.value = null
   }
@@ -90,23 +76,6 @@ class AdminManagementViewModel(
 
   fun loadSuperAdminDashboard(adminProfile: UserProfile) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        _superAdminUiState.value =
-          SuperAdminUiState.Success(
-            WcuDemoDataProvider.buildSuperAdminDashboardSummary(
-              adminProfile = adminProfile,
-              faculties = demoFaculties,
-              departments = demoDepartments,
-              teachers = demoTeachers,
-              courses = demoCourses,
-              students = demoStudents,
-              administrators = demoAdmins,
-              auditLogs = demoAuditLogs,
-            )
-          )
-        return@launch
-      }
-
       _superAdminUiState.value = SuperAdminUiState.Loading
       repository.loadSuperAdminDashboardSummary(adminProfile)
         .onSuccess { summary ->
@@ -123,20 +92,6 @@ class AdminManagementViewModel(
 
   fun loadDepartmentAdminDashboard(adminRecord: AdminAccountRecord) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        _departmentAdminUiState.value =
-          DepartmentAdminUiState.Success(
-            WcuDemoDataProvider.buildDepartmentAdminDashboardSummary(
-              adminRecord = adminRecord,
-              teachers = demoTeachers,
-              courses = demoCourses,
-              students = demoStudents,
-              auditLogs = demoAuditLogs,
-            )
-          )
-        return@launch
-      }
-
       _departmentAdminUiState.value = DepartmentAdminUiState.Loading
       repository.loadDepartmentAdminDashboardSummary(adminRecord)
         .onSuccess { summary ->
@@ -175,32 +130,6 @@ class AdminManagementViewModel(
       }
       if (cleanFacultyId.isBlank() || cleanDepartmentId.isBlank()) {
         _actionBanner.value = true to "Please select both an assigned Faculty and Department."
-        return@launch
-      }
-
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
-        if (demoAdmins.any { it.email.equals(normalizedEmail, ignoreCase = true) }) {
-          _actionBanner.value =
-            true to "An administrator account already exists for $normalizedEmail."
-          return@launch
-        }
-        val newUid = "demo_dept_admin_${UUID.randomUUID().toString().take(6)}"
-        val newRecord =
-          AdminAccountRecord(
-            uid = newUid,
-            fullName = cleanName,
-            email = normalizedEmail,
-            role = UserProfile.ROLE_DEPARTMENT_ADMIN,
-            facultyId = cleanFacultyId,
-            departmentId = cleanDepartmentId,
-            isActive = true,
-            createdBy = adminProfile.uid,
-          )
-        demoAdmins = demoAdmins + newRecord
-        _actionBanner.value =
-          false to "Demo Department Admin (${newRecord.email}) created and assigned to $cleanDepartmentId."
-        onSuccess()
-        loadSuperAdminDashboard(adminProfile)
         return@launch
       }
 
@@ -250,15 +179,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
-        demoAdmins =
-          demoAdmins.map { if (it.uid == targetAdminUid) it.copy(isActive = isActive) else it }
-        val verb = if (isActive) "activated" else "deactivated"
-        _actionBanner.value = false to "Administrator $targetAdminUid has been $verb."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.setAdministratorActiveStatus(
@@ -287,21 +207,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
-        demoAdmins =
-          demoAdmins.map {
-            if (it.uid == targetAdminUid) {
-              it.copy(facultyId = newFacultyId, departmentId = newDepartmentId)
-            } else {
-              it
-            }
-          }
-        _actionBanner.value =
-          false to "Reassigned $targetAdminUid to $newDepartmentId ($newFacultyId)."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.updateDepartmentAdminAssignment(
@@ -331,14 +236,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        val item = Faculty(id = facultyId.trim(), name = name.trim(), description = description.trim(), isActive = isActive)
-        demoFaculties = demoFaculties.filterNot { it.id == item.id } + item
-        _actionBanner.value = false to "Faculty '${item.name}' saved."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       repository.upsertFaculty(facultyId, name, description, isActive)
         .onSuccess { faculty ->
@@ -363,21 +260,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        val item =
-          Department(
-            id = departmentId.trim(),
-            name = name.trim(),
-            facultyId = facultyId.trim(),
-            description = description.trim(),
-            isActive = isActive,
-          )
-        demoDepartments = demoDepartments.filterNot { it.id == item.id } + item
-        _actionBanner.value = false to "Department '${item.name}' saved."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       repository.upsertDepartment(departmentId, name, facultyId, description, isActive)
         .onSuccess { dept ->
@@ -401,26 +283,9 @@ class AdminManagementViewModel(
     isActive: Boolean,
     adminRecord: AdminAccountRecord,
   ) {
-    val facId = adminRecord.facultyId.orEmpty()
-    val deptId = adminRecord.departmentId.orEmpty()
+    val facId = adminRecord.facultyId.orEmpty().trim()
+    val deptId = adminRecord.departmentId.orEmpty().trim()
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        val item =
-          Teacher(
-            id = teacherId.trim(),
-            fullName = fullName.trim(),
-            email = email.trim(),
-            facultyId = facId,
-            departmentId = deptId,
-            specialization = specialization.trim(),
-            isActive = isActive,
-          )
-        demoTeachers = demoTeachers.filterNot { it.id == item.id } + item
-        _actionBanner.value = false to "Department teacher '${item.fullName}' saved in $deptId."
-        loadDepartmentAdminDashboard(adminRecord)
-        return@launch
-      }
-
       _isMutating.value = true
       repository.upsertTeacher(
         teacherId = teacherId,
@@ -459,7 +324,7 @@ class AdminManagementViewModel(
     isActive: Boolean,
     adminRecord: AdminAccountRecord,
   ) {
-    val deptId = adminRecord.departmentId.orEmpty()
+    val deptId = adminRecord.departmentId.orEmpty().trim()
     val canonicalSemester =
       com.example.data.model.CourseAssignmentOptions.normalizeSemesterLabel(semester)
     val resolvedAcademicYear = academicYear.trim().ifBlank { "2026/27" }
@@ -480,29 +345,6 @@ class AdminManagementViewModel(
         _actionBanner.value = true to "Please select a valid Semester (Semester 1 or Semester 2)."
         return@launch
       }
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        val item =
-          Course(
-            id = courseId.trim(),
-            courseCode = courseCode.trim().uppercase(),
-            courseName = courseName.trim(),
-            teacherId = teacherId.trim(),
-            departmentId = deptId,
-            semesterId = resolvedSemesterId,
-            academicYear = resolvedAcademicYear,
-            yearOfStudy = yearOfStudy,
-            semester = canonicalSemester,
-            isActive = isActive,
-          )
-        demoCourses = demoCourses.filterNot { it.id == item.id } + item
-        val statusLabel = if (isActive) "Active" else "Inactive"
-        _actionBanner.value =
-          false to
-            "Course assignment '${item.courseCode}' saved (${com.example.data.model.CourseAssignmentOptions.formatYearLabel(yearOfStudy)} • $canonicalSemester • $statusLabel)."
-        loadDepartmentAdminDashboard(adminRecord)
-        return@launch
-      }
-
       _isMutating.value = true
       repository.upsertCourse(
         courseId = courseId,
@@ -541,17 +383,6 @@ class AdminManagementViewModel(
   ) {
     val deptId = adminRecord.departmentId.orEmpty()
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        demoCourses =
-          demoCourses.map {
-            if (it.id == course.id && it.departmentId == deptId) it.copy(isActive = isActive) else it
-          }
-        val verb = if (isActive) "activated" else "deactivated"
-        _actionBanner.value = false to "Course assignment '${course.courseCode}' $verb."
-        loadDepartmentAdminDashboard(adminRecord)
-        return@launch
-      }
-
       _isMutating.value = true
       repository.setDepartmentCourseActiveStatus(
         courseId = course.id,
@@ -583,23 +414,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        val item =
-          Teacher(
-            id = teacherId.trim(),
-            fullName = fullName.trim(),
-            email = email.trim(),
-            facultyId = facultyId.trim(),
-            departmentId = departmentId.trim(),
-            specialization = specialization.trim(),
-            isActive = isActive,
-          )
-        demoTeachers = demoTeachers.filterNot { it.id == item.id } + item
-        _actionBanner.value = false to "University teacher '${item.fullName}' saved in ${item.departmentId}."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       repository.upsertTeacher(
         teacherId = teacherId,
@@ -638,24 +452,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        val item =
-          Course(
-            id = courseId.trim(),
-            courseCode = courseCode.trim().uppercase(),
-            courseName = courseName.trim(),
-            teacherId = teacherId.trim(),
-            departmentId = departmentId.trim(),
-            semesterId = semesterId.trim(),
-            academicYear = academicYear.trim(),
-            isActive = isActive,
-          )
-        demoCourses = demoCourses.filterNot { it.id == item.id } + item
-        _actionBanner.value = false to "University course '${item.courseCode}' saved in ${item.departmentId}."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       repository.upsertCourse(
         courseId = courseId,
@@ -692,13 +488,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        _actionBanner.value =
-          false to "Semester '${name.trim()}' (${academicYear.trim()}) updated."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       repository.upsertSemester(
         semesterId = semesterId,
@@ -731,21 +520,6 @@ class AdminManagementViewModel(
     viewModelScope.launch {
       val newStatus = if (approve) UserProfile.STATUS_APPROVED else UserProfile.STATUS_REJECTED
       val cleanReason = if (approve) "" else rejectionReason.trim()
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        demoStudents =
-          demoStudents.map { student ->
-            if (student.uid == studentUid) {
-              student.copy(registrationStatus = newStatus, rejectionReason = cleanReason)
-            } else {
-              student
-            }
-          }
-        _actionBanner.value =
-          false to "Student registration marked as $newStatus."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.reviewStudentAcademicRegistration(
@@ -777,21 +551,6 @@ class AdminManagementViewModel(
     viewModelScope.launch {
       val newStatus = if (approve) UserProfile.STATUS_APPROVED else UserProfile.STATUS_REJECTED
       val cleanReason = if (approve) "" else rejectionReason.trim()
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        demoStudents =
-          demoStudents.map { student ->
-            if (student.uid == studentUid && student.departmentId == adminRecord.departmentId) {
-              student.copy(registrationStatus = newStatus, rejectionReason = cleanReason)
-            } else {
-              student
-            }
-          }
-        _actionBanner.value =
-          false to "Department student registration marked as $newStatus."
-        loadDepartmentAdminDashboard(adminRecord)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.reviewStudentAcademicRegistration(
@@ -820,22 +579,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid, demoModeEnabled)) {
-        if (targetAdmin.uid == adminProfile.uid) {
-          _actionBanner.value = true to "Super Admin cannot delete their own administrator account."
-          return@launch
-        }
-        if (targetAdmin.role != UserProfile.ROLE_DEPARTMENT_ADMIN) {
-          _actionBanner.value = true to "Super Admin accounts are protected and cannot be deleted."
-          return@launch
-        }
-        demoAdmins = demoAdmins.filterNot { it.uid == targetAdmin.uid }
-        _actionBanner.value =
-          false to "Deleted Department Admin '${targetAdmin.fullName}' (${targetAdmin.email})."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteDepartmentAdmin(targetAdmin.uid, reason)
@@ -859,24 +602,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        val blockers = buildList {
-          if (demoDepartments.any { it.facultyId == faculty.id }) add("departments")
-          if (demoTeachers.any { it.facultyId == faculty.id }) add("teachers")
-          if (demoStudents.any { it.facultyId == faculty.id }) add("students")
-          if (demoAdmins.any { it.facultyId == faculty.id }) add("administrators")
-        }
-        if (blockers.isNotEmpty()) {
-          _actionBanner.value =
-            true to "Cannot delete faculty '${faculty.name}' (${faculty.id}) because related records exist in: ${blockers.joinToString(", ")}."
-          return@launch
-        }
-        demoFaculties = demoFaculties.filterNot { it.id == faculty.id }
-        _actionBanner.value = false to "Deleted faculty '${faculty.name}' (${faculty.id})."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteFaculty(faculty.id, reason)
@@ -899,24 +624,6 @@ class AdminManagementViewModel(
     adminProfile: UserProfile,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        val blockers = buildList {
-          if (demoStudents.any { it.departmentId == department.id }) add("students")
-          if (demoTeachers.any { it.departmentId == department.id }) add("teachers")
-          if (demoCourses.any { it.departmentId == department.id }) add("courses")
-          if (demoAdmins.any { it.departmentId == department.id }) add("administrators")
-        }
-        if (blockers.isNotEmpty()) {
-          _actionBanner.value =
-            true to "Cannot delete department '${department.name}' (${department.id}) because related records exist in: ${blockers.joinToString(", ")}."
-          return@launch
-        }
-        demoDepartments = demoDepartments.filterNot { it.id == department.id }
-        _actionBanner.value = false to "Deleted department '${department.name}' (${department.id})."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteDepartment(department.id, reason)
@@ -940,14 +647,6 @@ class AdminManagementViewModel(
     adminRecord: AdminAccountRecord,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        demoStudents = demoStudents.filterNot { it.uid == student.uid }
-        _actionBanner.value =
-          false to "Deleted student '${student.fullName}' (${student.studentId})."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteOrArchiveStudent(student.uid, adminRecord, reason)
@@ -976,16 +675,6 @@ class AdminManagementViewModel(
     adminRecord: AdminAccountRecord,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        demoStudents = demoStudents.filterNot {
-          it.uid == student.uid && it.departmentId == adminRecord.departmentId
-        }
-        _actionBanner.value =
-          false to "Deleted student '${student.fullName}' (${student.studentId})."
-        loadDepartmentAdminDashboard(adminRecord)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteOrArchiveStudent(student.uid, adminRecord, reason)
@@ -1015,22 +704,6 @@ class AdminManagementViewModel(
     adminRecord: AdminAccountRecord,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        val blockers = buildList {
-          if (demoCourses.any { it.teacherId == teacher.id }) add("assigned courses")
-        }
-        if (blockers.isNotEmpty()) {
-          demoTeachers = demoTeachers.map { if (it.id == teacher.id) it.copy(isActive = false) else it }
-          _actionBanner.value =
-            false to "Archived teacher '${teacher.fullName}' (${teacher.id}) to preserve ${blockers.joinToString(" and ")}."
-        } else {
-          demoTeachers = demoTeachers.filterNot { it.id == teacher.id }
-          _actionBanner.value = false to "Deleted teacher '${teacher.fullName}' (${teacher.id})."
-        }
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteOrArchiveTeacher(teacher.id, adminRecord, reason)
@@ -1059,25 +732,6 @@ class AdminManagementViewModel(
     adminRecord: AdminAccountRecord,
   ) {
     viewModelScope.launch {
-      val deptId = adminRecord.departmentId.orEmpty()
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        val blockers = buildList {
-          if (demoCourses.any { it.departmentId == deptId && it.teacherId == teacher.id }) add("assigned courses")
-        }
-        if (blockers.isNotEmpty()) {
-          demoTeachers = demoTeachers.map {
-            if (it.id == teacher.id && it.departmentId == deptId) it.copy(isActive = false) else it
-          }
-          _actionBanner.value =
-            false to "Archived teacher '${teacher.fullName}' (${teacher.id}) to preserve ${blockers.joinToString(" and ")}."
-        } else {
-          demoTeachers = demoTeachers.filterNot { it.id == teacher.id && it.departmentId == deptId }
-          _actionBanner.value = false to "Deleted teacher '${teacher.fullName}' (${teacher.id})."
-        }
-        loadDepartmentAdminDashboard(adminRecord)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteOrArchiveTeacher(teacher.id, adminRecord, reason)
@@ -1107,13 +761,6 @@ class AdminManagementViewModel(
     adminRecord: AdminAccountRecord,
   ) {
     viewModelScope.launch {
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        demoCourses = demoCourses.filterNot { it.id == course.id }
-        _actionBanner.value = false to "Deleted course '${course.courseCode} — ${course.courseName}'."
-        loadSuperAdminDashboard(adminProfile)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteOrArchiveCourse(course.id, adminRecord, reason)
@@ -1142,14 +789,6 @@ class AdminManagementViewModel(
     adminRecord: AdminAccountRecord,
   ) {
     viewModelScope.launch {
-      val deptId = adminRecord.departmentId.orEmpty()
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        demoCourses = demoCourses.filterNot { it.id == course.id && it.departmentId == deptId }
-        _actionBanner.value = false to "Deleted course '${course.courseCode} — ${course.courseName}'."
-        loadDepartmentAdminDashboard(adminRecord)
-        return@launch
-      }
-
       _isMutating.value = true
       _actionBanner.value = null
       repository.deleteOrArchiveCourse(course.id, adminRecord, reason)
@@ -1209,65 +848,6 @@ class AdminManagementViewModel(
           facultyId = assignedFacId,
           departmentId = assignedDeptId,
         )
-
-      if (WcuDemoDataProvider.isDemoUid(adminRecord.uid)) {
-        runCatching {
-          val dataset =
-            AdminManagementRepository.buildExportDatasetFromRecords(
-              actorUid = adminRecord.uid,
-              actorName = adminRecord.fullName,
-              actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
-              assignedFacultyId = assignedFacId,
-              assignedDepartmentId = assignedDeptId,
-              filter = enforcedFilter,
-              faculties = demoFaculties,
-              departments = demoDepartments,
-              semesters = WcuDemoDataProvider.demoSemesters,
-              teachers = demoTeachers,
-              courses = demoCourses,
-              students = WcuDemoDataProvider.demoStudents,
-              evaluations = WcuDemoDataProvider.demoEvaluations,
-            )
-          val generated =
-            when (format) {
-              ExportFormat.PDF ->
-                EvaluationReportExporter.generatePdfReport(outputDir, dataset).getOrThrow()
-              ExportFormat.XLSX ->
-                EvaluationReportExporter.generateExcelReport(outputDir, dataset).getOrThrow()
-            }
-          val newLog =
-            AdminAuditLog(
-              id = "log_demo_export_${System.currentTimeMillis()}",
-              actorUid = adminRecord.uid,
-              actorRole = UserProfile.ROLE_DEPARTMENT_ADMIN,
-              assignedDepartmentId = assignedDeptId,
-              action = AdminManagementRepository.ACTION_EXPORT_EVALUATION_REPORT,
-              targetCollection = AdminManagementRepository.COLLECTION_EVALUATIONS,
-              targetDocumentId = dataset.reportScope,
-              exportFormat = format.code,
-              reportScope = dataset.reportScope,
-              selectedFilters = enforcedFilter.toAuditSummaryString(),
-              exportedRecordCount = dataset.totalEvaluationsCount,
-              details =
-                "Exported ${format.code} report (${generated.fileName}) • ${dataset.totalEvaluationsCount} records • Filters: ${enforcedFilter.toAuditSummaryString()}",
-            )
-          demoAuditLogs = listOf(newLog) + demoAuditLogs
-          generated
-        }
-          .onSuccess { reportFile ->
-            _isExporting.value = false
-            _lastExportedReport.value = reportFile
-            _actionBanner.value =
-              false to "${format.displayName} generated (${reportFile.fileName} • ${reportFile.exportedRecordCount} records)."
-            loadDepartmentAdminDashboard(adminRecord)
-          }
-          .onFailure { err ->
-            _isExporting.value = false
-            _actionBanner.value =
-              true to (err.localizedMessage ?: "Failed to generate ${format.displayName}.")
-          }
-        return@launch
-      }
 
       repository.prepareAuthorizedExportDataset(enforcedFilter)
         .mapCatching { dataset ->
@@ -1329,65 +909,6 @@ class AdminManagementViewModel(
 
       _isExporting.value = true
       _actionBanner.value = null
-
-      if (WcuDemoDataProvider.isDemoUid(adminProfile.uid)) {
-        runCatching {
-          val dataset =
-            AdminManagementRepository.buildExportDatasetFromRecords(
-              actorUid = adminProfile.uid,
-              actorName = adminProfile.fullName,
-              actorRole = UserProfile.ROLE_SUPER_ADMIN,
-              assignedFacultyId = null,
-              assignedDepartmentId = null,
-              filter = filter,
-              faculties = demoFaculties,
-              departments = demoDepartments,
-              semesters = WcuDemoDataProvider.demoSemesters,
-              teachers = demoTeachers,
-              courses = demoCourses,
-              students = WcuDemoDataProvider.demoStudents,
-              evaluations = WcuDemoDataProvider.demoEvaluations,
-            )
-          val generated =
-            when (format) {
-              ExportFormat.PDF ->
-                EvaluationReportExporter.generatePdfReport(outputDir, dataset).getOrThrow()
-              ExportFormat.XLSX ->
-                EvaluationReportExporter.generateExcelReport(outputDir, dataset).getOrThrow()
-            }
-          val newLog =
-            AdminAuditLog(
-              id = "log_demo_export_${System.currentTimeMillis()}",
-              actorUid = adminProfile.uid,
-              actorRole = UserProfile.ROLE_SUPER_ADMIN,
-              assignedDepartmentId = filter.departmentId.orEmpty(),
-              action = AdminManagementRepository.ACTION_EXPORT_EVALUATION_REPORT,
-              targetCollection = AdminManagementRepository.COLLECTION_EVALUATIONS,
-              targetDocumentId = dataset.reportScope,
-              exportFormat = format.code,
-              reportScope = dataset.reportScope,
-              selectedFilters = filter.toAuditSummaryString(),
-              exportedRecordCount = dataset.totalEvaluationsCount,
-              details =
-                "Exported ${format.code} report (${generated.fileName}) • ${dataset.totalEvaluationsCount} records • Filters: ${filter.toAuditSummaryString()}",
-            )
-          demoAuditLogs = listOf(newLog) + demoAuditLogs
-          generated
-        }
-          .onSuccess { reportFile ->
-            _isExporting.value = false
-            _lastExportedReport.value = reportFile
-            _actionBanner.value =
-              false to "${format.displayName} generated (${reportFile.fileName} • ${reportFile.exportedRecordCount} records)."
-            loadSuperAdminDashboard(adminProfile)
-          }
-          .onFailure { err ->
-            _isExporting.value = false
-            _actionBanner.value =
-              true to (err.localizedMessage ?: "Failed to generate ${format.displayName}.")
-          }
-        return@launch
-      }
 
       repository.prepareAuthorizedExportDataset(filter)
         .mapCatching { dataset ->

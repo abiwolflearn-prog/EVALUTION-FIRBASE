@@ -45,6 +45,8 @@ import com.example.Phase2ArchitectureScreen
 import com.example.R
 import com.example.RegisterPreviewScreen
 import com.example.WelcomePreviewScreen
+import com.example.data.model.Department
+import com.example.data.model.Faculty
 import com.example.data.model.UserProfile
 import com.example.ui.auth.AuthSessionState
 import com.example.ui.theme.WcuBlue100
@@ -73,9 +75,13 @@ fun AuthNavigationGraph(
   onStudentEmailRegister: (String, String, String, String, String, String, String, Int, String, String) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
   onCompleteRegistration: (String, String, String, String, String, Int, String, String) -> Unit,
   onSendPasswordReset: (String, String) -> Unit,
-  onDemoStudentLogin: () -> Unit = {},
-  onDemoAdminLogin: () -> Unit = {},
-  onDemoSuperAdminLogin: () -> Unit = {},
+  faculties: List<Faculty> = emptyList(),
+  departments: List<Department> = emptyList(),
+  isLoadingFaculties: Boolean = false,
+  isLoadingDepartments: Boolean = false,
+  catalogError: String? = null,
+  onLoadFaculties: () -> Unit = {},
+  onSelectFaculty: (String) -> Unit = {},
 ) {
   val navController = rememberNavController()
   val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -207,12 +213,9 @@ fun AuthNavigationGraph(
         navController = navController,
         startDestination = startDestination,
       ) {
-        // Section 2: Welcome / Role Selection (includes Demo Login + Login & Registration navigation)
+        // Section 2: Welcome / Role Selection (Login & Registration navigation)
         composable(WcuRoutes.ROUTE_WELCOME) {
           WelcomePreviewScreen(
-            onDemoStudentLogin = onDemoStudentLogin,
-            onDemoAdminLogin = onDemoAdminLogin,
-            onDemoSuperAdminLogin = onDemoSuperAdminLogin,
             onStudentLogin = {
               loginRole = UserProfile.ROLE_STUDENT
               navigateSingleTop(WcuRoutes.ROUTE_LOGIN)
@@ -233,6 +236,13 @@ fun AuthNavigationGraph(
             onboardingState = onboardingState,
             isBusy = isBusy,
             feedbackBanner = feedbackBanner,
+            faculties = faculties,
+            departments = departments,
+            isLoadingFaculties = isLoadingFaculties,
+            isLoadingDepartments = isLoadingDepartments,
+            catalogError = catalogError,
+            onLoadFaculties = onLoadFaculties,
+            onSelectFaculty = onSelectFaculty,
             onClearBanner = onClearBanner,
             onStudentEmailRegister = onStudentEmailRegister,
             onSubmitProfile = onCompleteRegistration,

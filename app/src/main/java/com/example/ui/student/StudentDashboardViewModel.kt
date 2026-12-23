@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.R
+import com.example.data.model.Department
+import com.example.data.model.Faculty
 import com.example.data.model.StudentDashboardSummary
 import com.example.data.model.UserProfile
 import com.example.data.repository.StudentDashboardRepository
@@ -50,14 +52,6 @@ class StudentDashboardViewModel(
     observeJob?.cancel()
     observeJob =
       viewModelScope.launch {
-        if (com.example.data.model.WcuDemoDataProvider.isDemoUid(initialProfile.uid)) {
-          _uiState.value =
-            StudentDashboardUiState.Success(
-              com.example.data.model.WcuDemoDataProvider.buildStudentDashboardSummary(initialProfile)
-            )
-          return@launch
-        }
-
         _uiState.value = StudentDashboardUiState.Loading
         // First perform a full one-shot fetch to resolve cross-collection references cleanly
         repository
@@ -98,15 +92,6 @@ class StudentDashboardViewModel(
 
   fun refreshDashboard() {
     viewModelScope.launch {
-      if (com.example.data.model.WcuDemoDataProvider.isDemoUid(initialProfile.uid)) {
-        _uiState.value =
-          StudentDashboardUiState.Success(
-            com.example.data.model.WcuDemoDataProvider.buildStudentDashboardSummary(initialProfile),
-            isRefreshing = false,
-          )
-        return@launch
-      }
-
       val current = _uiState.value
       if (current is StudentDashboardUiState.Success) {
         _uiState.value = current.copy(isRefreshing = true)
@@ -152,23 +137,13 @@ class StudentDashboardViewModel(
       _submissionFeedback.value = null
 
       val result =
-        if (com.example.data.model.WcuDemoDataProvider.isDemoUid(initialProfile.uid)) {
-          com.example.data.model.WcuDemoDataProvider.submitDemoStudentEvaluation(
-            studentProfile = initialProfile,
-            teacherId = teacherId,
-            courseId = courseId,
-            questionRatings = questionRatings,
-            comment = comment,
-          )
-        } else {
-          repository.submitTeacherEvaluation(
-            studentUid = initialProfile.uid,
-            teacherId = teacherId,
-            courseId = courseId,
-            questionRatings = questionRatings,
-            comment = comment,
-          )
-        }
+        repository.submitTeacherEvaluation(
+          studentUid = initialProfile.uid,
+          teacherId = teacherId,
+          courseId = courseId,
+          questionRatings = questionRatings,
+          comment = comment,
+        )
 
       _isSubmittingEvaluation.value = false
       result
@@ -188,6 +163,78 @@ class StudentDashboardViewModel(
 
   private val _isResubmittingProfile = MutableStateFlow(false)
   val isResubmittingProfile: StateFlow<Boolean> = _isResubmittingProfile.asStateFlow()
+
+  private val _activeFaculties = MutableStateFlow<List<Faculty>>(emptyList())
+  val activeFaculties: StateFlow<List<Faculty>> = _activeFaculties.asStateFlow()
+
+  private val _activeDepartments = MutableStateFlow<List<Department>>(emptyList())
+  val activeDepartments: StateFlow<List<Department>> = _activeDepartments.asStateFlow()
+
+  private val _isLoadingFaculties = MutableStateFlow(false)
+  val isLoadingFaculties: StateFlow<Boolean> = _isLoadingFaculties.asStateFlow()
+
+  private val _isLoadingDepartments = MutableStateFlow(false)
+  val isLoadingDepartments: StateFlow<Boolean> = _isLoadingDepartments.asStateFlow()
+
+  private val _catalogError = MutableStateFlow<String?>(null)
+  val catalogError: StateFlow<String?> = _catalogError.asStateFlow()
+
+  private var requestedFacultyId: String = ""
+
+  fun loadActiveFaculties() {
+    viewModelScope.launch {
+      _isLoadingFaculties.value = true
+      _catalogError.value = null
+      userProfileRepository
+        .loadActiveFaculties()
+        .onSuccess { faculties ->
+          _activeFaculties.value = faculties
+          _isLoadingFaculties.value = false
+          if (faculties.isEmpty()) {
+            requestedFacultyId = ""
+            _activeDepartments.value = emptyList()
+          }
+        }
+        .onFailure { err ->
+          _activeFaculties.value = emptyList()
+          _activeDepartments.value = emptyList()
+          _isLoadingFaculties.value = false
+          _catalogError.value =
+            err.localizedMessage ?: "Unable to load active faculties from Cloud Firestore."
+        }
+    }
+  }
+
+  fun loadActiveDepartments(facultyId: String) {
+    val cleanFacultyId = facultyId.trim()
+    requestedFacultyId = cleanFacultyId
+    if (cleanFacultyId.isBlank()) {
+      _activeDepartments.value = emptyList()
+      _isLoadingDepartments.value = false
+      return
+    }
+    viewModelScope.launch {
+      _isLoadingDepartments.value = true
+      _activeDepartments.value = emptyList()
+      _catalogError.value = null
+      userProfileRepository
+        .loadActiveDepartmentsForFaculty(cleanFacultyId)
+        .onSuccess { departments ->
+          if (requestedFacultyId == cleanFacultyId) {
+            _activeDepartments.value = departments
+            _isLoadingDepartments.value = false
+          }
+        }
+        .onFailure { err ->
+          if (requestedFacultyId == cleanFacultyId) {
+            _activeDepartments.value = emptyList()
+            _isLoadingDepartments.value = false
+            _catalogError.value =
+              err.localizedMessage ?: "Unable to load active departments for the selected faculty."
+          }
+        }
+    }
+  }
 
   fun resubmitAcademicRegistration(
     fullName: String,

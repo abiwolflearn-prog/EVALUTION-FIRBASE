@@ -153,7 +153,7 @@ class AdminCreationWithoutManualUidTest : FirestoreEmulatorTestBase() {
         }
 
       val repo = AdminManagementRepository(firestore, auth, provisioningGateway = fakeGateway)
-      val viewModel = AdminManagementViewModel(repository = repo, demoModeEnabled = false)
+      val viewModel = AdminManagementViewModel(repository = repo)
 
       // A. Brand-new Firebase Auth account created
       var clearedOnSuccess = false
@@ -553,7 +553,7 @@ class AdminCreationWithoutManualUidTest : FirestoreEmulatorTestBase() {
         }
 
       val repo = AdminManagementRepository(firestore, auth, provisioningGateway = fakeGateway)
-      val viewModel = AdminManagementViewModel(repository = repo, demoModeEnabled = false)
+      val viewModel = AdminManagementViewModel(repository = repo)
 
       viewModel.createDepartmentAdmin(
         fullName = "Dr. Reset Failure",

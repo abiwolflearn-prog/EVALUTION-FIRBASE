@@ -257,6 +257,16 @@ service cloud.firestore {
              data.isActive is bool;
     }
 
+    function hasActiveMatchingFacultyAndDepartment(facultyId, departmentId) {
+      return facultyId is string &&
+             departmentId is string &&
+             exists(/databases/$(database)/documents/faculties/$(facultyId)) &&
+             get(/databases/$(database)/documents/faculties/$(facultyId)).data.isActive == true &&
+             exists(/databases/$(database)/documents/departments/$(departmentId)) &&
+             get(/databases/$(database)/documents/departments/$(departmentId)).data.isActive == true &&
+             get(/databases/$(database)/documents/departments/$(departmentId)).data.facultyId == facultyId;
+    }
+
     function isValidTeacher(data, teacherId) {
       return data.id == teacherId &&
              data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
@@ -405,6 +415,7 @@ service cloud.firestore {
                            incoming().role == 'student' &&
                            isWcuUniversityEmail(incoming().email) &&
                            incoming().studentId.size() >= 3 &&
+                           hasActiveMatchingFacultyAndDepartment(incoming().facultyId, incoming().departmentId) &&
                            'academicYear' in incoming() &&
                            'semester' in incoming() &&
                            'registrationStatus' in incoming() &&
@@ -419,7 +430,15 @@ service cloud.firestore {
                        isValidUserProfile(incoming()) &&
                        incoming().uid == existing().uid &&
                        incoming().createdAt == existing().createdAt && (
-                         (isOwner(userId) && isStudentOwnerUpdate(incoming(), existing())) ||
+                         (
+                           isOwner(userId) &&
+                           isStudentOwnerUpdate(incoming(), existing()) &&
+                           (
+                             (incoming().facultyId == existing().facultyId &&
+                              incoming().departmentId == existing().departmentId) ||
+                             hasActiveMatchingFacultyAndDepartment(incoming().facultyId, incoming().departmentId)
+                           )
+                         ) ||
                          (isSuperAdmin() && isSuperAdminUserUpdate(incoming(), existing())) ||
                          (isDepartmentAdminFor(existing().departmentId) && (
                            isDeptAdminStudentReview(incoming(), existing()) ||
@@ -502,15 +521,19 @@ service cloud.firestore {
     }
 
     // 7. Academic Directory Collections
-    // Faculties, Departments, and Semesters: Authenticated read, Super Admin-only write.
+    // Faculties and Departments:
+    // - Active catalog records are readable for student registration dropdowns (including before sign-in).
+    // - Signed-in users can read catalog records; writes remain strictly Super Admin-only.
     match /faculties/{facultyId} {
-      allow get, list: if isSignedIn();
+      allow get: if isSignedIn() || (resource != null && existing().isActive == true);
+      allow list: if isSignedIn() || existing().isActive == true;
       allow create, update: if isSignedIn() && isValidId(facultyId) && isSuperAdmin() && isValidFaculty(incoming(), facultyId);
       allow delete: if isSignedIn() && isValidId(facultyId) && isSuperAdmin();
     }
 
     match /departments/{departmentId} {
-      allow get, list: if isSignedIn();
+      allow get: if isSignedIn() || (resource != null && existing().isActive == true);
+      allow list: if isSignedIn() || existing().isActive == true;
       allow create, update: if isSignedIn() && isValidId(departmentId) && isSuperAdmin() && isValidDepartment(incoming(), departmentId);
       allow delete: if isSignedIn() && isValidId(departmentId) && isSuperAdmin();
     }

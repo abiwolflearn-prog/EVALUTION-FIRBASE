@@ -86,8 +86,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.FeedbackBannerCard
 import com.example.R
-import com.example.WCU_FACULTIES_AND_DEPTS
 import com.example.WCU_SEMESTER_OPTIONS
+import com.example.data.model.Department
+import com.example.data.model.Faculty
 import com.example.data.model.PendingCourseEvaluationItem
 import com.example.data.model.RecentEvaluationActivityItem
 import com.example.data.model.StudentDashboardSummary
@@ -132,6 +133,11 @@ fun StudentPortalScreen(
   val uiState by dashboardViewModel.uiState.collectAsStateWithLifecycle()
   val isResubmittingProfile by dashboardViewModel.isResubmittingProfile.collectAsStateWithLifecycle()
   val submissionFeedback by dashboardViewModel.submissionFeedback.collectAsStateWithLifecycle()
+  val activeFaculties by dashboardViewModel.activeFaculties.collectAsStateWithLifecycle()
+  val activeDepartments by dashboardViewModel.activeDepartments.collectAsStateWithLifecycle()
+  val isLoadingFaculties by dashboardViewModel.isLoadingFaculties.collectAsStateWithLifecycle()
+  val isLoadingDepartments by dashboardViewModel.isLoadingDepartments.collectAsStateWithLifecycle()
+  val catalogError by dashboardViewModel.catalogError.collectAsStateWithLifecycle()
   var currentTab by rememberSaveable { mutableStateOf(StudentPortalTab.HOME) }
   var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -371,6 +377,13 @@ fun StudentPortalScreen(
                     summary = summary,
                     isResubmitting = isResubmittingProfile,
                     feedbackBanner = effectiveBanner,
+                    faculties = activeFaculties,
+                    departments = activeDepartments,
+                    isLoadingFaculties = isLoadingFaculties,
+                    isLoadingDepartments = isLoadingDepartments,
+                    catalogError = catalogError,
+                    onLoadFaculties = dashboardViewModel::loadActiveFaculties,
+                    onSelectFaculty = dashboardViewModel::loadActiveDepartments,
                     onClearBanner = effectiveClearBanner,
                     onResubmit = dashboardViewModel::resubmitAcademicRegistration,
                   )
@@ -1672,25 +1685,25 @@ private fun StudentRejectedResubmissionHomeContent(
   summary: StudentDashboardSummary,
   isResubmitting: Boolean,
   feedbackBanner: Pair<Boolean, String>?,
+  faculties: List<Faculty>,
+  departments: List<Department>,
+  isLoadingFaculties: Boolean,
+  isLoadingDepartments: Boolean,
+  catalogError: String?,
+  onLoadFaculties: () -> Unit,
+  onSelectFaculty: (String) -> Unit,
   onClearBanner: () -> Unit,
   onResubmit: (String, String, String, String, Int, String, String) -> Unit,
 ) {
   val profile = summary.profile
-  val facultyKeys = WCU_FACULTIES_AND_DEPTS.keys.toList()
 
   var fullName by rememberSaveable(profile.uid, profile.fullName) { mutableStateOf(profile.fullName) }
   var studentId by rememberSaveable(profile.uid, profile.studentId) { mutableStateOf(profile.studentId) }
   var selectedFacultyId by rememberSaveable(profile.uid, profile.facultyId) {
-    mutableStateOf(
-      if (WCU_FACULTIES_AND_DEPTS.containsKey(profile.facultyId)) profile.facultyId else facultyKeys.first(),
-    )
+    mutableStateOf(profile.facultyId.trim())
   }
-  val availableDepts = WCU_FACULTIES_AND_DEPTS[selectedFacultyId]?.second.orEmpty()
-  var selectedDepartmentId by remember(selectedFacultyId, profile.departmentId) {
-    mutableStateOf(
-      availableDepts.firstOrNull { it.first == profile.departmentId }?.first
-        ?: availableDepts.firstOrNull()?.first.orEmpty(),
-    )
+  var selectedDepartmentId by rememberSaveable(profile.uid, profile.departmentId) {
+    mutableStateOf(profile.departmentId.trim())
   }
   var selectedYear by rememberSaveable(profile.uid, profile.yearOfStudy) {
     mutableStateOf(profile.yearOfStudy.coerceIn(1, 5))
@@ -1707,6 +1720,46 @@ private fun StudentRejectedResubmissionHomeContent(
   var facultyExpanded by remember { mutableStateOf(false) }
   var deptExpanded by remember { mutableStateOf(false) }
   var semesterExpanded by remember { mutableStateOf(false) }
+
+  LaunchedEffect(profile.uid) {
+    onLoadFaculties()
+  }
+
+  LaunchedEffect(faculties) {
+    if (faculties.isEmpty()) {
+      selectedFacultyId = ""
+      selectedDepartmentId = ""
+    } else if (faculties.none { it.id == selectedFacultyId }) {
+      selectedFacultyId =
+        faculties.firstOrNull { it.id == profile.facultyId.trim() }?.id
+          ?: faculties.first().id
+      selectedDepartmentId = ""
+    }
+  }
+
+  LaunchedEffect(selectedFacultyId) {
+    if (selectedFacultyId.isNotBlank()) {
+      onSelectFaculty(selectedFacultyId)
+    }
+  }
+
+  LaunchedEffect(departments, selectedFacultyId) {
+    val matchingDepts = departments.filter { it.facultyId == selectedFacultyId }
+    if (matchingDepts.none { it.id == selectedDepartmentId }) {
+      selectedDepartmentId =
+        matchingDepts.firstOrNull { it.id == profile.departmentId.trim() }?.id
+          ?: matchingDepts.firstOrNull()?.id.orEmpty()
+    }
+  }
+
+  val selectedFaculty = faculties.firstOrNull { it.id == selectedFacultyId }
+  val availableDepts = departments.filter { it.facultyId == selectedFacultyId && it.isActive }
+  val selectedDepartment = availableDepts.firstOrNull { it.id == selectedDepartmentId }
+  val canResubmitSelection =
+    !isLoadingFaculties &&
+      !isLoadingDepartments &&
+      selectedFaculty != null &&
+      selectedDepartment != null
 
   LazyColumn(
     modifier = Modifier
@@ -1811,31 +1864,80 @@ private fun StudentRejectedResubmissionHomeContent(
               .testTag("resubmit_student_id_input"),
           )
 
+          if (catalogError != null) {
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Text(
+                  text = catalogError,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                  modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                  onClick = {
+                    if (selectedFacultyId.isNotBlank() && faculties.isNotEmpty()) {
+                      onSelectFaculty(selectedFacultyId)
+                    } else {
+                      onLoadFaculties()
+                    }
+                  },
+                ) {
+                  Text("Retry")
+                }
+              }
+            }
+          }
+
           ExposedDropdownMenuBox(
-            expanded = facultyExpanded,
-            onExpandedChange = { facultyExpanded = !facultyExpanded },
+            expanded = facultyExpanded && faculties.isNotEmpty() && !isLoadingFaculties,
+            onExpandedChange = {
+              if (faculties.isNotEmpty() && !isLoadingFaculties) {
+                facultyExpanded = !facultyExpanded
+              }
+            },
           ) {
             OutlinedTextField(
-              value = WCU_FACULTIES_AND_DEPTS[selectedFacultyId]?.first.orEmpty(),
+              value =
+                when {
+                  isLoadingFaculties -> "Loading faculties..."
+                  selectedFaculty != null -> selectedFaculty.name
+                  faculties.isEmpty() -> "No active faculties available"
+                  else -> "Select College / Faculty"
+                },
               onValueChange = {},
               readOnly = true,
+              enabled = !isLoadingFaculties && faculties.isNotEmpty(),
               label = { Text("College / Faculty") },
               trailingIcon = {
-                ExposedDropdownMenuDefaults.TrailingIcon(expanded = facultyExpanded)
+                ExposedDropdownMenuDefaults.TrailingIcon(
+                  expanded = facultyExpanded && faculties.isNotEmpty(),
+                )
               },
               modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .testTag("resubmit_faculty_dropdown"),
             )
             ExposedDropdownMenu(
-              expanded = facultyExpanded,
+              expanded = facultyExpanded && faculties.isNotEmpty(),
               onDismissRequest = { facultyExpanded = false },
             ) {
-              WCU_FACULTIES_AND_DEPTS.forEach { (facId, pair) ->
+              faculties.forEach { faculty ->
                 DropdownMenuItem(
-                  text = { Text(pair.first) },
+                  text = { Text(faculty.name) },
                   onClick = {
-                    selectedFacultyId = facId
+                    if (selectedFacultyId != faculty.id) {
+                      selectedFacultyId = faculty.id
+                      selectedDepartmentId = ""
+                    }
                     facultyExpanded = false
                   },
                 )
@@ -1844,32 +1946,57 @@ private fun StudentRejectedResubmissionHomeContent(
           }
 
           ExposedDropdownMenuBox(
-            expanded = deptExpanded,
-            onExpandedChange = { deptExpanded = !deptExpanded },
+            expanded = deptExpanded && availableDepts.isNotEmpty() && !isLoadingDepartments,
+            onExpandedChange = {
+              if (availableDepts.isNotEmpty() && !isLoadingDepartments) {
+                deptExpanded = !deptExpanded
+              }
+            },
           ) {
-            val selectedDeptLabel =
-              availableDepts.firstOrNull { it.first == selectedDepartmentId }?.second.orEmpty()
             OutlinedTextField(
-              value = selectedDeptLabel,
+              value =
+                when {
+                  isLoadingDepartments -> "Loading departments..."
+                  selectedFaculty == null -> "Select a faculty first"
+                  selectedDepartment != null -> selectedDepartment.name
+                  availableDepts.isEmpty() -> "No active departments available"
+                  else -> "Select Academic Department"
+                },
               onValueChange = {},
               readOnly = true,
+              enabled = !isLoadingDepartments && availableDepts.isNotEmpty(),
               label = { Text("Academic Department") },
+              supportingText =
+                if (!isLoadingDepartments && selectedFaculty != null && availableDepts.isEmpty()) {
+                  {
+                    Text(
+                      "No active departments exist under ${selectedFaculty.name}. Please choose another faculty or contact an administrator.",
+                      color = MaterialTheme.colorScheme.error,
+                    )
+                  }
+                } else {
+                  null
+                },
+              isError = !isLoadingDepartments && selectedFaculty != null && availableDepts.isEmpty(),
               trailingIcon = {
-                ExposedDropdownMenuDefaults.TrailingIcon(expanded = deptExpanded)
+                ExposedDropdownMenuDefaults.TrailingIcon(
+                  expanded = deptExpanded && availableDepts.isNotEmpty(),
+                )
               },
               modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .testTag("resubmit_department_dropdown"),
             )
             ExposedDropdownMenu(
-              expanded = deptExpanded,
+              expanded = deptExpanded && availableDepts.isNotEmpty(),
               onDismissRequest = { deptExpanded = false },
             ) {
-              availableDepts.forEach { (depId, depName) ->
+              availableDepts.forEach { dept ->
                 DropdownMenuItem(
-                  text = { Text(depName) },
+                  text = { Text(dept.name) },
                   onClick = {
-                    selectedDepartmentId = depId
+                    selectedDepartmentId = dept.id
                     deptExpanded = false
                   },
                 )
@@ -1935,17 +2062,20 @@ private fun StudentRejectedResubmissionHomeContent(
 
           Button(
             onClick = {
+              val facId = selectedFaculty?.id.orEmpty()
+              val depId = selectedDepartment?.id.orEmpty()
+              if (facId.isBlank() || depId.isBlank()) return@Button
               onResubmit(
                 fullName,
                 studentId,
-                selectedFacultyId,
-                selectedDepartmentId,
+                facId,
+                depId,
                 selectedYear,
                 academicYear,
                 selectedSemester,
               )
             },
-            enabled = !isResubmitting,
+            enabled = !isResubmitting && canResubmitSelection,
             modifier = Modifier
               .fillMaxWidth()
               .height(50.dp)

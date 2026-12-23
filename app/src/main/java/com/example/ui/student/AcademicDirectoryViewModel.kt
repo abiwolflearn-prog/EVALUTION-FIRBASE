@@ -122,15 +122,6 @@ class AcademicDirectoryViewModel(
 
   fun refreshDirectory() {
     viewModelScope.launch {
-      if (com.example.data.model.WcuDemoDataProvider.isDemoUid(studentProfile.uid)) {
-        _uiState.value =
-          AcademicDirectoryUiState.Success(
-            com.example.data.model.WcuDemoDataProvider.buildAcademicDirectorySnapshot(),
-            isRefreshing = false,
-          )
-        return@launch
-      }
-
       val current = _uiState.value
       if (current is AcademicDirectoryUiState.Success) {
         _uiState.value = current.copy(isRefreshing = true)
@@ -157,18 +148,6 @@ class AcademicDirectoryViewModel(
 
   fun openTeacherDetails(teacherId: String) {
     viewModelScope.launch {
-      if (com.example.data.model.WcuDemoDataProvider.isDemoUid(studentProfile.uid)) {
-        val details =
-          com.example.data.model.WcuDemoDataProvider.buildTeacherProfileDetails(
-            teacherId = teacherId,
-            studentProfile = studentProfile,
-          )
-        _teacherDetailState.value =
-          if (details == null) TeacherDetailUiState.MissingOrInactive(teacherId)
-          else TeacherDetailUiState.Loaded(details)
-        return@launch
-      }
-
       _teacherDetailState.value = TeacherDetailUiState.Loading
       repository
         .loadTeacherProfileDetails(teacherId = teacherId, studentProfile = studentProfile)
